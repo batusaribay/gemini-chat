@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 
 mod budget;
@@ -58,7 +58,7 @@ enum Command {
         #[arg(long)]
         resume: Option<String>,
     },
-    /// Line by line REPL, no commands
+    /// Line by line REPL with slash commands
     Repl {
         /// Model slug, default is the account's first model
         #[arg(long, default_value = rpc::DEFAULT_MODEL)]
@@ -137,7 +137,9 @@ fn main() -> Result<()> {
     });
 
     let Some(command) = Cli::parse().command else {
-        return default_command();
+        let mut help = Cli::command();
+        help.print_help()?;
+        return Ok(());
     };
 
     match command {
@@ -234,18 +236,6 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Agy { args } => run_agy(args),
-    }
-}
-
-/// Bare `gemini-chat` on a terminal goes straight to the Antigravity frontend;
-/// anywhere else it is a usage error rather than a surprise piped session.
-fn default_command() -> Result<()> {
-    use std::io::IsTerminal;
-    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        run_agy(Vec::new())
-    } else {
-        eprintln!("usage: gemini-chat <ask|repl|agy|serve|...>");
-        std::process::exit(2);
     }
 }
 

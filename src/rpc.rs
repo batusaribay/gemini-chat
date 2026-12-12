@@ -106,6 +106,10 @@ impl Chat {
         self.conversation = thread.map(|[cid, rid, rcid]| Conversation { cid, rid, rcid });
     }
 
+    pub fn set_effort(&mut self, effort: Effort) {
+        self.effort = effort;
+    }
+
     pub fn effort_label(&self) -> &'static str {
         self.effort.label()
     }

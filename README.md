@@ -9,7 +9,7 @@ gemini-chat ask "why is the sky blue"
 gemini-chat repl
 ```
 
-`gemini-chat` with no arguments is the same as `gemini-chat agy`.
+`gemini-chat` with no arguments prints the command list.
 
 ## Install
 
@@ -43,7 +43,7 @@ account = "1"
 
 ```
 gemini-chat ask "..."     one question, answer printed
-gemini-chat repl          line by line, no commands, Ctrl-D quits
+gemini-chat repl          line by line, Ctrl-D quits
 gemini-chat agy           interactive, through Antigravity CLI
 ```
 
@@ -58,6 +58,11 @@ low 18s, with most of that time spent upstream before the first chunk arrives.
 REPL keys: Enter sends, arrows and Home/End move the cursor, Ctrl-A and Ctrl-E jump
 to the ends, Ctrl-U clears, Ctrl-C clears the line, Ctrl-D quits, up and down walk
 history.
+
+REPL commands: `/new`, `/sessions`, `/resume <id>`, `/delete <id>`, `/clear`,
+`/markdown [on|off]`, `/effort <level>`, `/model`, `/budget`, `/instructions`,
+`/help`, `/quit`. `/effort` starts a new conversation, since effort is chosen per
+thread. Anything not starting with `/` is sent to Gemini.
 
 ## Sessions
 
