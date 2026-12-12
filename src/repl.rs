@@ -97,8 +97,11 @@ fn run_piped(chat: &mut rpc::Chat, markdown_on: bool) -> Result<()> {
 }
 
 fn read_line(prompt: &str, history: &[String]) -> Result<Option<String>> {
+    use unicode_width::UnicodeWidthStr;
+
     terminal::enable_raw_mode()?;
     let mut buffer = String::new();
+    let mut cursor = 0usize;
     let mut index = history.len();
 
     let outcome = loop {
@@ -109,6 +112,10 @@ fn read_line(prompt: &str, history: &[String]) -> Result<Option<String>> {
             terminal::Clear(terminal::ClearType::CurrentLine)
         )?;
         write!(out, "{prompt}{buffer}")?;
+        let back = buffer[cursor..].width();
+        if back > 0 {
+            execute!(out, cursor::MoveLeft(back as u16))?;
+        }
         out.flush()?;
 
         let Event::Key(key) = event::read()? else {
@@ -117,22 +124,39 @@ fn read_line(prompt: &str, history: &[String]) -> Result<Option<String>> {
         if key.kind != KeyEventKind::Press {
             continue;
         }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Enter => break Some(buffer.clone()),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                break Some(String::new());
-            }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => break None,
-            KeyCode::Backspace => {
-                buffer.pop();
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('c') if ctrl => break Some(String::new()),
+            KeyCode::Char('d') if ctrl => break None,
+            KeyCode::Char('u') if ctrl => {
                 buffer.clear();
+                cursor = 0;
+            }
+            KeyCode::Char('a') if ctrl => cursor = 0,
+            KeyCode::Char('e') if ctrl => cursor = buffer.len(),
+            KeyCode::Left => cursor = previous_boundary(&buffer, cursor),
+            KeyCode::Right => cursor = next_boundary(&buffer, cursor),
+            KeyCode::Home => cursor = 0,
+            KeyCode::End => cursor = buffer.len(),
+            KeyCode::Backspace => {
+                if cursor > 0 {
+                    let previous = previous_boundary(&buffer, cursor);
+                    buffer.replace_range(previous..cursor, "");
+                    cursor = previous;
+                }
+            }
+            KeyCode::Delete => {
+                if cursor < buffer.len() {
+                    let next = next_boundary(&buffer, cursor);
+                    buffer.replace_range(cursor..next, "");
+                }
             }
             KeyCode::Up => {
                 if index > 0 {
                     index -= 1;
                     buffer = history[index].clone();
+                    cursor = buffer.len();
                 }
             }
             KeyCode::Down => {
@@ -143,8 +167,12 @@ fn read_line(prompt: &str, history: &[String]) -> Result<Option<String>> {
                     index = history.len();
                     buffer.clear();
                 }
+                cursor = buffer.len();
             }
-            KeyCode::Char(ch) => buffer.push(ch),
+            KeyCode::Char(ch) => {
+                buffer.insert(cursor, ch);
+                cursor += ch.len_utf8();
+            }
             _ => {}
         }
     };
@@ -152,4 +180,20 @@ fn read_line(prompt: &str, history: &[String]) -> Result<Option<String>> {
     terminal::disable_raw_mode()?;
     println!();
     Ok(outcome)
+}
+
+fn previous_boundary(text: &str, index: usize) -> usize {
+    text[..index]
+        .char_indices()
+        .next_back()
+        .map(|(position, _)| position)
+        .unwrap_or(0)
+}
+
+fn next_boundary(text: &str, index: usize) -> usize {
+    text[index..]
+        .chars()
+        .next()
+        .map(|ch| index + ch.len_utf8())
+        .unwrap_or(index)
 }

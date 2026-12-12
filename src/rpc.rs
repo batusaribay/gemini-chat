@@ -331,7 +331,24 @@ fn parse_chunk(line: &str) -> (Option<String>, Option<Conversation>) {
             }
         }
     }
+    if best.is_empty() {
+        // Newer replies stream numbered-field updates instead of candidates,
+        // for example when a tool or card renders the answer.
+        best = fields_field_text(fields).unwrap_or_default();
+    }
     ((!best.is_empty()).then_some(best), conversation)
+}
+
+/// Some frames carry the reply at payload[2]["7"][0] rather than in candidates.
+fn fields_field_text(fields: &[Value]) -> Option<String> {
+    fields
+        .get(2)?
+        .as_object()?
+        .get("7")?
+        .as_array()?
+        .first()?
+        .as_str()
+        .map(str::to_string)
 }
 
 fn inner_payload(line: &str) -> Option<Value> {

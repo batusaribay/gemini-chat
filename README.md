@@ -4,9 +4,9 @@ A Rust CLI to chat with the Gemini web app from the terminal, using your browser
 session instead of an API key.
 
 ```
+gemini-chat                       opens the TUI on a terminal
 gemini-chat ask "why is the sky blue"
 gemini-chat repl
-gemini-chat tui
 ```
 
 ## Install
@@ -54,7 +54,8 @@ in config. The account exposes one model, so effort is the only lever on speed.
 Measured on a free account for the same short prompt: default 14s, medium 32s,
 low 18s, with most of that time spent upstream before the first chunk arrives.
 
-REPL keys: Enter sends, Ctrl-C clears the line, Ctrl-D quits, up and down walk
+REPL keys: Enter sends, arrows and Home/End move the cursor, Ctrl-A and Ctrl-E jump
+to the ends, Ctrl-U clears, Ctrl-C clears the line, Ctrl-D quits, up and down walk
 history.
 
 TUI keys: Enter sends, Alt+Enter or Ctrl-J adds a line, Esc abandons the current

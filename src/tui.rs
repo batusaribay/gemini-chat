@@ -35,6 +35,7 @@ struct Message {
 struct App {
     messages: Vec<Message>,
     input: String,
+    cursor: usize,
     history: Vec<String>,
     history_index: usize,
     streaming: bool,
@@ -59,6 +60,7 @@ pub fn run(
     let mut app = App {
         messages: Vec::new(),
         input: String::new(),
+        cursor: 0,
         history: Vec::new(),
         history_index: 0,
         streaming: false,
@@ -164,6 +166,7 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
                 return Ok(false);
             }
             app.input.clear();
+            app.cursor = 0;
         }
         KeyCode::Char('m') if ctrl => app.markdown = !app.markdown,
         KeyCode::Char('i') if ctrl => {
@@ -177,8 +180,14 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
                 text,
             });
         }
-        KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => app.input.push('\n'),
-        KeyCode::Char('j') if ctrl => app.input.push('\n'),
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+            app.input.insert(app.cursor, '\n');
+            app.cursor += 1;
+        }
+        KeyCode::Char('j') if ctrl => {
+            app.input.insert(app.cursor, '\n');
+            app.cursor += 1;
+        }
         KeyCode::Enter => {
             let prompt = app.input.trim().to_string();
             if prompt.is_empty() {
@@ -201,6 +210,7 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
             app.history.push(prompt.clone());
             app.history_index = app.history.len();
             app.input.clear();
+            app.cursor = 0;
             app.messages.push(Message {
                 role: Role::You,
                 text: prompt.clone(),
@@ -231,6 +241,7 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
             if app.history_index > 0 {
                 app.history_index -= 1;
                 app.input = app.history[app.history_index].clone();
+                app.cursor = app.input.len();
             }
         }
         KeyCode::Down => {
@@ -241,11 +252,33 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
                 app.history_index = app.history.len();
                 app.input.clear();
             }
+            app.cursor = app.input.len();
         }
+        KeyCode::Left => {
+            app.cursor = previous_boundary(&app.input, app.cursor);
+        }
+        KeyCode::Right => {
+            app.cursor = next_boundary(&app.input, app.cursor);
+        }
+        KeyCode::Home => app.cursor = 0,
+        KeyCode::End => app.cursor = app.input.len(),
         KeyCode::Backspace => {
-            app.input.pop();
+            if app.cursor > 0 {
+                let previous = previous_boundary(&app.input, app.cursor);
+                app.input.replace_range(previous..app.cursor, "");
+                app.cursor = previous;
+            }
         }
-        KeyCode::Char(ch) => app.input.push(ch),
+        KeyCode::Delete => {
+            if app.cursor < app.input.len() {
+                let next = next_boundary(&app.input, app.cursor);
+                app.input.replace_range(app.cursor..next, "");
+            }
+        }
+        KeyCode::Char(ch) => {
+            app.input.insert(app.cursor, ch);
+            app.cursor += ch.len_utf8();
+        }
         _ => {}
     }
     Ok(true)
@@ -272,39 +305,82 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     }
     frame.render_widget(paragraph.scroll((app.scroll, 0)), areas[0]);
 
-    let mut input_lines: Vec<Line> = app
-        .input
-        .split('\n')
-        .map(|line| Line::from(line.to_string()))
-        .collect();
-    if input_lines.is_empty() {
-        input_lines.push(Line::from(""));
-    }
-    let first = input_lines.remove(0);
-    let mut prefixed = vec![Line::from(vec![
+    let mut input_lines: Vec<Line> = vec![Line::from(vec![
         Span::styled("> ", Style::default().add_modifier(Modifier::DIM)),
-        first.spans.into_iter().next().unwrap_or_default(),
+        Span::raw(app.input.clone()),
     ])];
-    prefixed.extend(input_lines);
+    let _ = &mut input_lines;
     frame.render_widget(
-        Paragraph::new(Text::from(prefixed)).wrap(Wrap { trim: false }),
+        Paragraph::new(Text::from(input_lines)).wrap(Wrap { trim: false }),
         areas[1],
     );
+    let (cursor_x, cursor_y) = cursor_position(app, areas[1]);
+    frame.set_cursor_position((cursor_x, cursor_y));
 
-    let mode = if app.markdown { "md on" } else { "md off" };
-    let state = if app.streaming { "streaming" } else { "idle" };
-    let status = format!(
-        "{} · {} effort · {} left · {} · {} · Ctrl-D quit",
-        app.model, app.effort, app.remaining, mode, state
+    let mode = if app.markdown { "md" } else { "plain" };
+    let state = if app.streaming {
+        "streaming · esc stops"
+    } else {
+        "idle"
+    };
+    let left = format!("{} · {}", app.model, app.effort);
+    let right = format!("{} left · {} · {}", app.remaining, mode, state);
+    let right_width = unicode_width::UnicodeWidthStr::width(right.as_str()) as u16;
+    let columns =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).split(areas[2]);
+    frame.render_widget(
+        Paragraph::new(left).style(Style::default().add_modifier(Modifier::BOLD)),
+        columns[0],
     );
     frame.render_widget(
-        Paragraph::new(status).style(Style::default().add_modifier(Modifier::DIM)),
-        areas[2],
+        Paragraph::new(right)
+            .style(Style::default().add_modifier(Modifier::DIM))
+            .alignment(ratatui::layout::Alignment::Right),
+        columns[1],
     );
 }
 
 /// Ratatui 0.29 keeps Paragraph::line_count private, so estimate the wrapped
 /// height to clamp scrolling.
+fn cursor_position(app: &App, area: ratatui::layout::Rect) -> (u16, u16) {
+    use unicode_width::UnicodeWidthChar;
+    let width = area.width.max(1) as usize;
+    let mut column = 2usize; // "> "
+    let mut row = 0usize;
+    for ch in app.input[..app.cursor].chars() {
+        if ch == '\n' {
+            row += 1;
+            column = 0;
+            continue;
+        }
+        let advance = ch.width().unwrap_or(0);
+        if column + advance > width {
+            row += 1;
+            column = 0;
+        }
+        column += advance;
+    }
+    let x = area.x + column.min(width.saturating_sub(1)) as u16;
+    let y = (area.y + row as u16).min(area.y + area.height.saturating_sub(1));
+    (x, y)
+}
+
+fn previous_boundary(text: &str, index: usize) -> usize {
+    text[..index]
+        .char_indices()
+        .next_back()
+        .map(|(position, _)| position)
+        .unwrap_or(0)
+}
+
+fn next_boundary(text: &str, index: usize) -> usize {
+    text[index..]
+        .chars()
+        .next()
+        .map(|ch| index + ch.len_utf8())
+        .unwrap_or(index)
+}
+
 fn wrapped_height(lines: &[Line<'static>], width: u16) -> u16 {
     use unicode_width::UnicodeWidthStr;
     let width = width.max(1) as usize;

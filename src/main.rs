@@ -24,7 +24,7 @@ mod usage;
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -136,7 +136,11 @@ fn main() -> Result<()> {
         std::process::exit(130);
     });
 
-    match Cli::parse().command {
+    let Some(command) = Cli::parse().command else {
+        return default_command();
+    };
+
+    match command {
         Command::Ask {
             prompt,
             model,
@@ -181,17 +185,7 @@ fn main() -> Result<()> {
             instructions,
             effort,
             timing,
-        } => {
-            let connection = session::connect(&model, effort, instructions, true, timing)?;
-            let render = session::markdown_default(&connection.config, markdown, no_markdown);
-            let files = instructions::load(None, true)
-                .into_iter()
-                .map(|item| format!("{} · {} bytes", item.path.display(), item.text.len()))
-                .collect();
-            let model_name = connection.chat.model_name().to_string();
-            let effort = connection.chat.effort_label().to_string();
-            tui::run(connection.chat, model_name, effort, render, files)
-        }
+        } => run_tui(model, markdown, no_markdown, instructions, effort, timing),
         Command::Instructions { show } => edit_instructions(show),
         Command::Login { browser, profile } => {
             let config = config::Config::load()?;
@@ -241,6 +235,44 @@ fn main() -> Result<()> {
         }
         Command::Agy { args } => run_agy(args),
     }
+}
+
+/// Bare `gemini-chat` is the TUI on a terminal; anywhere else it is a usage error
+/// rather than a surprise piped session.
+fn default_command() -> Result<()> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        run_tui(
+            rpc::DEFAULT_MODEL.to_string(),
+            false,
+            false,
+            None,
+            None,
+            false,
+        )
+    } else {
+        eprintln!("usage: gemini-chat <ask|repl|tui|serve|agy|...>");
+        std::process::exit(2);
+    }
+}
+
+fn run_tui(
+    model: String,
+    markdown: bool,
+    no_markdown: bool,
+    instructions: Option<PathBuf>,
+    effort: Option<String>,
+    timing: bool,
+) -> Result<()> {
+    let connection = session::connect(&model, effort, instructions, true, timing)?;
+    let render = session::markdown_default(&connection.config, markdown, no_markdown);
+    let files = instructions::load(None, true)
+        .into_iter()
+        .map(|item| format!("{} · {} bytes", item.path.display(), item.text.len()))
+        .collect();
+    let model_name = connection.chat.model_name().to_string();
+    let effort = connection.chat.effort_label().to_string();
+    tui::run(connection.chat, model_name, effort, render, files)
 }
 
 fn ask(
