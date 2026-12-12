@@ -4,10 +4,12 @@ A Rust CLI to chat with the Gemini web app from the terminal, using your browser
 session instead of an API key.
 
 ```
-gemini-chat                       opens the TUI on a terminal
+gemini-chat agy
 gemini-chat ask "why is the sky blue"
 gemini-chat repl
 ```
+
+`gemini-chat` with no arguments is the same as `gemini-chat agy`.
 
 ## Install
 
@@ -42,12 +44,11 @@ account = "1"
 ```
 gemini-chat ask "..."     one question, answer printed
 gemini-chat repl          line by line, no commands, Ctrl-D quits
-gemini-chat tui           full screen
+gemini-chat agy           interactive, through Antigravity CLI
 ```
 
 Markdown is on for terminals and off for pipes. Override per run with
-`--markdown` or `--no-markdown`, or set `markdown = true` in config. In the TUI,
-Ctrl-M toggles it live.
+`--markdown` or `--no-markdown`, or set `markdown = true` in config.
 
 Thinking effort: `--effort low|medium|high`, default medium, or `effort = "low"`
 in config. The account exposes one model, so effort is the only lever on speed.
@@ -58,18 +59,6 @@ REPL keys: Enter sends, arrows and Home/End move the cursor, Ctrl-A and Ctrl-E j
 to the ends, Ctrl-U clears, Ctrl-C clears the line, Ctrl-D quits, up and down walk
 history.
 
-TUI: a single column of messages, a prompt pinned at the bottom, and no status
-bar. Transient notices appear above the prompt and fade. Overlays are small
-reference windows, not menus: they list, and Esc closes them.
-
-Keys: Enter sends, Alt+Enter or Ctrl-J adds a line, arrows/Home/End edit, Ctrl-P
-lists the keys, Ctrl-L lists sessions, Ctrl-N starts a new one, Ctrl-M toggles
-markdown, Ctrl-E cycles effort, Ctrl-O shows the model and effort, Ctrl-B shows
-budget, Ctrl-I shows instruction files, Ctrl-Y copies the last answer, Ctrl-S
-exports the transcript, Ctrl-R retries the last prompt, Esc stops a stream or
-closes an overlay, PgUp/PgDn, Ctrl-U/Ctrl-D and the wheel scroll, Ctrl-Home goes
-to the top, Ctrl-End follows, Ctrl-C clears the input and quits when empty.
-
 ## Sessions
 
 Every turn is saved to `~/.local/share/gemini-chat/sessions/`, one file per
@@ -78,7 +67,6 @@ conversation, written atomically and mode 0600.
 ```
 gemini-chat ask -c "and why?"
 gemini-chat repl --continue
-gemini-chat tui --resume <id>
 gemini-chat sessions                 # list
 gemini-chat sessions --show <id>     # transcript
 gemini-chat sessions --delete <id>

@@ -20,7 +20,7 @@ pub struct Span {
 pub type Line = Vec<Span>;
 
 /// Renders markdown into styled lines. Both frontends consume this so the REPL
-/// and the TUI can never disagree about what a document says.
+/// so every frontend agrees about what a document says.
 pub fn parse(markdown: &str) -> Vec<Line> {
     let mut lines: Vec<Line> = vec![Vec::new()];
     let mut stack: Vec<Style> = Vec::new();

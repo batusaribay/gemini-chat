@@ -14,7 +14,6 @@ mod rpc;
 mod server;
 mod session;
 mod sessions;
-mod tui;
 mod usage;
 
 #[derive(Parser)]
@@ -61,33 +60,6 @@ enum Command {
     },
     /// Line by line REPL, no commands
     Repl {
-        /// Model slug, default is the account's first model
-        #[arg(long, default_value = rpc::DEFAULT_MODEL)]
-        model: String,
-        /// Render answers as markdown
-        #[arg(long)]
-        markdown: bool,
-        /// Print answers as plain text
-        #[arg(long = "no-markdown")]
-        no_markdown: bool,
-        /// Thinking level: low, medium (default) or high
-        #[arg(long)]
-        effort: Option<String>,
-        /// Print request timings to stderr
-        #[arg(long)]
-        timing: bool,
-        /// Extra instruction file
-        #[arg(long)]
-        instructions: Option<PathBuf>,
-        /// Continue the most recent session
-        #[arg(long = "continue", short = 'c')]
-        continue_session: bool,
-        /// Resume a session by id
-        #[arg(long)]
-        resume: Option<String>,
-    },
-    /// Full screen terminal UI
-    Tui {
         /// Model slug, default is the account's first model
         #[arg(long, default_value = rpc::DEFAULT_MODEL)]
         model: String,
@@ -213,25 +185,6 @@ fn main() -> Result<()> {
             let saved = attach_session(&mut chat, continue_session, resume)?;
             repl::run(&mut chat, render, saved)
         }
-        Command::Tui {
-            model,
-            markdown,
-            no_markdown,
-            instructions,
-            effort,
-            timing,
-            continue_session,
-            resume,
-        } => run_tui(
-            model,
-            markdown,
-            no_markdown,
-            instructions,
-            effort,
-            timing,
-            continue_session,
-            resume,
-        ),
         Command::Sessions { delete, show } => sessions_command(delete, show),
         Command::Instructions { show } => edit_instructions(show),
         Command::Login { browser, profile } => {
@@ -284,49 +237,16 @@ fn main() -> Result<()> {
     }
 }
 
-/// Bare `gemini-chat` is the TUI on a terminal; anywhere else it is a usage error
-/// rather than a surprise piped session.
+/// Bare `gemini-chat` on a terminal goes straight to the Antigravity frontend;
+/// anywhere else it is a usage error rather than a surprise piped session.
 fn default_command() -> Result<()> {
     use std::io::IsTerminal;
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        run_tui(
-            rpc::DEFAULT_MODEL.to_string(),
-            false,
-            false,
-            None,
-            None,
-            false,
-            false,
-            None,
-        )
+        run_agy(Vec::new())
     } else {
-        eprintln!("usage: gemini-chat <ask|repl|tui|serve|agy|...>");
+        eprintln!("usage: gemini-chat <ask|repl|agy|serve|...>");
         std::process::exit(2);
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_tui(
-    model: String,
-    markdown: bool,
-    no_markdown: bool,
-    instructions: Option<PathBuf>,
-    effort: Option<String>,
-    timing: bool,
-    continue_session: bool,
-    resume: Option<String>,
-) -> Result<()> {
-    let connection = session::connect(&model, effort, instructions, true, timing)?;
-    let render = session::markdown_default(&connection.config, markdown, no_markdown);
-    let files = instructions::load(None, true)
-        .into_iter()
-        .map(|item| format!("{} · {} bytes", item.path.display(), item.text.len()))
-        .collect();
-    let model_name = connection.chat.model_name().to_string();
-    let effort = connection.chat.effort_label().to_string();
-    let mut chat = connection.chat;
-    let saved = attach_session(&mut chat, continue_session, resume)?;
-    tui::run(chat, model_name, effort, render, files, saved)
 }
 
 fn attach_session(
