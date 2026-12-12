@@ -96,6 +96,16 @@ impl Chat {
         &self.model.name
     }
 
+    pub fn thread(&self) -> Option<[String; 3]> {
+        self.conversation
+            .as_ref()
+            .map(|c| [c.cid.clone(), c.rid.clone(), c.rcid.clone()])
+    }
+
+    pub fn set_thread(&mut self, thread: Option<[String; 3]>) {
+        self.conversation = thread.map(|[cid, rid, rcid]| Conversation { cid, rid, rcid });
+    }
+
     pub fn effort_label(&self) -> &'static str {
         self.effort.label()
     }

@@ -58,9 +58,28 @@ REPL keys: Enter sends, arrows and Home/End move the cursor, Ctrl-A and Ctrl-E j
 to the ends, Ctrl-U clears, Ctrl-C clears the line, Ctrl-D quits, up and down walk
 history.
 
-TUI keys: Enter sends, Alt+Enter or Ctrl-J adds a line, Esc abandons the current
-stream, PgUp/PgDn scroll, up and down walk history, Ctrl-M toggles markdown,
-Ctrl-I lists loaded instruction files, Ctrl-D quits.
+TUI keys: Enter sends, Alt+Enter or Ctrl-J adds a line, arrows/Home/End edit,
+Ctrl-P and Ctrl-N walk history, Esc abandons the current stream, PgUp/PgDn or
+Ctrl-U/Ctrl-D scroll, g and G jump to top and bottom, the mouse wheel scrolls,
+Ctrl-M toggles markdown, Ctrl-I lists instruction files, Ctrl-D quits.
+
+## Sessions
+
+Every turn is saved to `~/.local/share/gemini-chat/sessions/`, one file per
+conversation, written atomically and mode 0600.
+
+```
+gemini-chat ask -c "and why?"
+gemini-chat repl --continue
+gemini-chat tui --resume <id>
+gemini-chat sessions                 # list
+gemini-chat sessions --show <id>     # transcript
+gemini-chat sessions --delete <id>
+```
+
+`-c` and `--continue` reopen the most recent session. Resuming replays the stored
+Gemini thread ids; if the server no longer knows the thread, the messages are
+flattened into a prompt instead, so old sessions still work.
 
 ## Instructions
 

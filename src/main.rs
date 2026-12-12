@@ -13,6 +13,7 @@ mod repl;
 mod rpc;
 mod server;
 mod session;
+mod sessions;
 mod tui;
 mod usage;
 
@@ -51,6 +52,12 @@ enum Command {
         /// Extra instruction file
         #[arg(long)]
         instructions: Option<PathBuf>,
+        /// Continue the most recent session
+        #[arg(long = "continue", short = 'c')]
+        continue_session: bool,
+        /// Resume a session by id
+        #[arg(long)]
+        resume: Option<String>,
     },
     /// Line by line REPL, no commands
     Repl {
@@ -72,6 +79,12 @@ enum Command {
         /// Extra instruction file
         #[arg(long)]
         instructions: Option<PathBuf>,
+        /// Continue the most recent session
+        #[arg(long = "continue", short = 'c')]
+        continue_session: bool,
+        /// Resume a session by id
+        #[arg(long)]
+        resume: Option<String>,
     },
     /// Full screen terminal UI
     Tui {
@@ -93,6 +106,21 @@ enum Command {
         /// Extra instruction file
         #[arg(long)]
         instructions: Option<PathBuf>,
+        /// Continue the most recent session
+        #[arg(long = "continue", short = 'c')]
+        continue_session: bool,
+        /// Resume a session by id
+        #[arg(long)]
+        resume: Option<String>,
+    },
+    /// List, resume or delete saved sessions
+    Sessions {
+        /// Delete a session by id
+        #[arg(long)]
+        delete: Option<String>,
+        /// Print a session transcript
+        #[arg(long)]
+        show: Option<String>,
     },
     /// Edit or list the global instruction file
     Instructions {
@@ -149,6 +177,8 @@ fn main() -> Result<()> {
             instructions,
             effort,
             timing,
+            continue_session,
+            resume,
         } => {
             let prompt = prompt.join(" ");
             if prompt.trim().is_empty() {
@@ -163,6 +193,8 @@ fn main() -> Result<()> {
                 instructions,
                 effort,
                 timing,
+                continue_session,
+                resume,
             )
         }
         Command::Repl {
@@ -172,11 +204,14 @@ fn main() -> Result<()> {
             instructions,
             effort,
             timing,
+            continue_session,
+            resume,
         } => {
             let connection = session::connect(&model, effort, instructions, true, timing)?;
             let render = session::markdown_default(&connection.config, markdown, no_markdown);
             let mut chat = connection.chat;
-            repl::run(&mut chat, render)
+            let saved = attach_session(&mut chat, continue_session, resume)?;
+            repl::run(&mut chat, render, saved)
         }
         Command::Tui {
             model,
@@ -185,7 +220,19 @@ fn main() -> Result<()> {
             instructions,
             effort,
             timing,
-        } => run_tui(model, markdown, no_markdown, instructions, effort, timing),
+            continue_session,
+            resume,
+        } => run_tui(
+            model,
+            markdown,
+            no_markdown,
+            instructions,
+            effort,
+            timing,
+            continue_session,
+            resume,
+        ),
+        Command::Sessions { delete, show } => sessions_command(delete, show),
         Command::Instructions { show } => edit_instructions(show),
         Command::Login { browser, profile } => {
             let config = config::Config::load()?;
@@ -249,6 +296,8 @@ fn default_command() -> Result<()> {
             None,
             None,
             false,
+            false,
+            None,
         )
     } else {
         eprintln!("usage: gemini-chat <ask|repl|tui|serve|agy|...>");
@@ -256,6 +305,7 @@ fn default_command() -> Result<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_tui(
     model: String,
     markdown: bool,
@@ -263,6 +313,8 @@ fn run_tui(
     instructions: Option<PathBuf>,
     effort: Option<String>,
     timing: bool,
+    continue_session: bool,
+    resume: Option<String>,
 ) -> Result<()> {
     let connection = session::connect(&model, effort, instructions, true, timing)?;
     let render = session::markdown_default(&connection.config, markdown, no_markdown);
@@ -272,7 +324,39 @@ fn run_tui(
         .collect();
     let model_name = connection.chat.model_name().to_string();
     let effort = connection.chat.effort_label().to_string();
-    tui::run(connection.chat, model_name, effort, render, files)
+    let mut chat = connection.chat;
+    let saved = attach_session(&mut chat, continue_session, resume)?;
+    tui::run(chat, model_name, effort, render, files, saved)
+}
+
+fn attach_session(
+    chat: &mut rpc::Chat,
+    continue_session: bool,
+    resume: Option<String>,
+) -> Result<Option<sessions::Session>> {
+    let saved = match resume {
+        Some(id) => Some(sessions::Session::load(&id)?),
+        None if continue_session => sessions::Session::latest(),
+        None => None,
+    };
+    if let Some(session) = &saved {
+        chat.set_thread(session.thread.clone());
+    }
+    Ok(saved)
+}
+
+fn save_turn(
+    saved: &mut Option<sessions::Session>,
+    chat: &mut rpc::Chat,
+    prompt: &str,
+    answer: &str,
+) {
+    let session =
+        saved.get_or_insert_with(|| sessions::Session::new(chat.model_name(), chat.effort_label()));
+    session.push("user", prompt);
+    session.push("model", answer);
+    session.thread = chat.thread();
+    let _ = session.save();
 }
 
 fn ask(
@@ -283,10 +367,13 @@ fn ask(
     instructions: Option<PathBuf>,
     effort: Option<String>,
     timing: bool,
+    continue_session: bool,
+    resume: Option<String>,
 ) -> Result<()> {
     let connection = session::connect(model, effort, instructions, true, timing)?;
     let render = session::markdown_default(&connection.config, markdown, no_markdown);
     let mut chat = connection.chat;
+    let mut saved = attach_session(&mut chat, continue_session, resume)?;
 
     let mut usage = usage::Usage::load();
     let mut overridden = false;
@@ -294,22 +381,51 @@ fn ask(
         return Ok(());
     }
 
-    let result = if render {
-        let mut buffer = String::new();
-        let result = chat.ask(prompt, |delta| {
-            buffer.push_str(delta);
+    let mut buffer = String::new();
+    let result = chat.ask(prompt, |delta| {
+        buffer.push_str(delta);
+        if render {
             Ok(())
-        });
-        if result.is_ok() {
-            println!("{}", markdown::ansi(&buffer));
+        } else {
+            rpc::print_delta(delta)
         }
-        result
-    } else {
-        chat.ask(prompt, rpc::print_delta)
-    };
+    });
+    if render && result.is_ok() {
+        println!("{}", markdown::ansi(&buffer));
+    }
     usage.record();
     result?;
+    save_turn(&mut saved, &mut chat, prompt, &buffer);
     println!();
+    Ok(())
+}
+
+fn sessions_command(delete: Option<String>, show: Option<String>) -> Result<()> {
+    if let Some(id) = delete {
+        sessions::Session::delete(&id)?;
+        println!("deleted {id}");
+        return Ok(());
+    }
+    if let Some(id) = show {
+        let session = sessions::Session::load(&id)?;
+        println!("{} · {} messages", session.title, session.messages.len());
+        for message in &session.messages {
+            println!("\n[{}]\n{}", message.role, message.text);
+        }
+        return Ok(());
+    }
+    let sessions = sessions::list();
+    if sessions.is_empty() {
+        println!("no saved sessions");
+    }
+    for session in sessions {
+        println!(
+            "{}  {:>3} msgs  {}",
+            session.id,
+            session.messages.len(),
+            session.title
+        );
+    }
     Ok(())
 }
 

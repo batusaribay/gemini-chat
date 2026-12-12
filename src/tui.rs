@@ -1,14 +1,17 @@
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEventKind,
+};
 use ratatui::{
     layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Paragraph, Wrap},
+    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
 use std::{sync::mpsc, thread, time::Duration};
 
-use crate::{instructions, markdown, rpc, usage};
+use crate::{instructions, markdown, rpc, sessions, usage};
 
 enum Command {
     Ask(String),
@@ -16,7 +19,7 @@ enum Command {
 
 enum Event_ {
     Delta(String),
-    Done,
+    Done(Option<[String; 3]>),
     Failed(String),
     Remaining(u32),
 }
@@ -47,6 +50,7 @@ struct App {
     model: String,
     effort: String,
     instructions: Vec<String>,
+    session: Option<sessions::Session>,
 }
 
 pub fn run(
@@ -55,10 +59,32 @@ pub fn run(
     effort: String,
     markdown_on: bool,
     instruction_files: Vec<String>,
+    saved: Option<sessions::Session>,
 ) -> Result<()> {
     let remaining = usage::Usage::load().remaining();
+    let mut messages: Vec<Message> = saved
+        .as_ref()
+        .map(|session| {
+            session
+                .messages
+                .iter()
+                .map(|message| Message {
+                    role: if message.role == "user" {
+                        Role::You
+                    } else {
+                        Role::Model
+                    },
+                    text: message.text.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    messages.push(Message {
+        role: Role::Note,
+        text: "ctrl-m markdown, ctrl-i instructions, g/G scroll".to_string(),
+    });
     let mut app = App {
-        messages: Vec::new(),
+        messages,
         input: String::new(),
         cursor: 0,
         history: Vec::new(),
@@ -72,15 +98,18 @@ pub fn run(
         model,
         effort,
         instructions: instruction_files,
+        session: saved,
     };
 
     let (command_tx, command_rx) = mpsc::channel::<Command>();
     let (event_tx, event_rx) = mpsc::channel::<Event_>();
     thread::spawn(move || worker(chat, command_rx, event_tx));
 
+    crossterm::execute!(std::io::stdout(), EnableMouseCapture)?;
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app, command_tx, event_rx);
     ratatui::restore();
+    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     result
 }
 
@@ -95,7 +124,7 @@ fn worker(mut chat: rpc::Chat, commands: mpsc::Receiver<Command>, events: mpsc::
         usage.record();
         match result {
             Ok(()) => {
-                let _ = events.send(Event_::Done);
+                let _ = events.send(Event_::Done(chat.thread()));
             }
             Err(err) => {
                 let _ = events.send(Event_::Failed(format!("{err:#}")));
@@ -121,12 +150,30 @@ fn event_loop(
                                 message.text.push_str(&delta);
                             }
                         }
-                        app.follow = true;
+                        // Keep the user's position if they scrolled up.
+                        if app.follow {
+                            app.scroll = u16::MAX;
+                        }
                     }
                 }
-                Event_::Done => {
+                Event_::Done(thread) => {
                     app.streaming = false;
                     app.abandoned = false;
+                    let answer = app
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| matches!(message.role, Role::Model))
+                        .map(|message| message.text.clone())
+                        .unwrap_or_default();
+                    let prompt = app.history.last().cloned().unwrap_or_default();
+                    let session = app
+                        .session
+                        .get_or_insert_with(|| sessions::Session::new(&app.model, &app.effort));
+                    session.push("user", &prompt);
+                    session.push("model", &answer);
+                    session.thread = thread;
+                    let _ = session.save();
                 }
                 Event_::Failed(error) => {
                     app.streaming = false;
@@ -145,14 +192,26 @@ fn event_loop(
         if !event::poll(Duration::from_millis(50))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-        if !handle_key(app, key, &commands)? {
-            return Ok(());
+        match event::read()? {
+            Event::Key(key) => {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                if !handle_key(app, key, &commands)? {
+                    return Ok(());
+                }
+            }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    app.follow = false;
+                    app.scroll = app.scroll.saturating_sub(3);
+                }
+                MouseEventKind::ScrollDown => {
+                    app.scroll = app.scroll.saturating_add(3);
+                }
+                _ => {}
+            },
+            _ => {}
         }
     }
 }
@@ -237,6 +296,18 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
         KeyCode::PageDown => {
             app.scroll = app.scroll.saturating_add(10);
         }
+        KeyCode::Char('u') if ctrl => {
+            app.follow = false;
+            app.scroll = app.scroll.saturating_sub(5);
+        }
+        KeyCode::Char('d') if ctrl => {
+            app.scroll = app.scroll.saturating_add(5);
+        }
+        KeyCode::Char('g') => {
+            app.follow = false;
+            app.scroll = 0;
+        }
+        KeyCode::Char('G') => app.follow = true,
         KeyCode::Up => {
             if app.history_index > 0 {
                 app.history_index -= 1;
@@ -292,18 +363,29 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     ])
     .areas(frame.area());
 
-    let width = areas[0].width.max(10);
-    let lines = message_lines(app);
-    let total = wrapped_height(&lines, width);
-    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let width = areas[0].width.max(10) as usize;
+    let lines = wrap_lines(message_lines(app), width);
+    let total = lines.len() as u16;
     let visible = areas[0].height;
     let max_scroll = total.saturating_sub(visible);
     if app.follow {
         app.scroll = max_scroll;
     } else {
         app.scroll = app.scroll.min(max_scroll);
+        if app.scroll == max_scroll {
+            app.follow = true;
+        }
     }
-    frame.render_widget(paragraph.scroll((app.scroll, 0)), areas[0]);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).scroll((app.scroll, 0)),
+        areas[0],
+    );
+    let mut scrollbar = ScrollbarState::new(max_scroll as usize).position(app.scroll as usize);
+    frame.render_stateful_widget(
+        Scrollbar::new(ScrollbarOrientation::VerticalRight),
+        areas[0],
+        &mut scrollbar,
+    );
 
     let mut input_lines: Vec<Line> = vec![Line::from(vec![
         Span::styled("> ", Style::default().add_modifier(Modifier::DIM)),
@@ -320,8 +402,10 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let mode = if app.markdown { "md" } else { "plain" };
     let state = if app.streaming {
         "streaming · esc stops"
+    } else if app.follow {
+        "idle · g top"
     } else {
-        "idle"
+        "scrolled · G follows"
     };
     let left = format!("{} · {}", app.model, app.effort);
     let right = format!("{} left · {} · {}", app.remaining, mode, state);
@@ -340,8 +424,6 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     );
 }
 
-/// Ratatui 0.29 keeps Paragraph::line_count private, so estimate the wrapped
-/// height to clamp scrolling.
 fn cursor_position(app: &App, area: ratatui::layout::Rect) -> (u16, u16) {
     use unicode_width::UnicodeWidthChar;
     let width = area.width.max(1) as usize;
@@ -381,16 +463,76 @@ fn next_boundary(text: &str, index: usize) -> usize {
         .unwrap_or(index)
 }
 
-fn wrapped_height(lines: &[Line<'static>], width: u16) -> u16 {
-    use unicode_width::UnicodeWidthStr;
-    let width = width.max(1) as usize;
-    lines
-        .iter()
-        .map(|line| {
-            let used: usize = line.spans.iter().map(|span| span.content.width()).sum();
-            used.div_ceil(width).max(1) as u16
-        })
-        .sum()
+/// Word wraps styled lines to an exact width, so scroll offsets are real line
+/// numbers instead of an estimate.
+fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    use unicode_width::UnicodeWidthChar;
+
+    let width = width.max(1);
+    let mut out: Vec<Line<'static>> = Vec::new();
+
+    for line in lines {
+        let chars: Vec<(char, Style)> = line
+            .spans
+            .into_iter()
+            .flat_map(|span| {
+                let style = span.style;
+                span.content
+                    .chars()
+                    .map(move |ch| (ch, style))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        if chars.is_empty() {
+            out.push(Line::from(""));
+            continue;
+        }
+
+        let mut start = 0;
+        while start < chars.len() {
+            let mut end = start;
+            let mut used = 0usize;
+            let mut last_space = None;
+            while end < chars.len() {
+                let advance = chars[end].0.width().unwrap_or(0);
+                if used + advance > width {
+                    break;
+                }
+                used += advance;
+                if chars[end].0 == ' ' {
+                    last_space = Some(end);
+                }
+                end += 1;
+            }
+            if end < chars.len() {
+                if let Some(space) = last_space {
+                    if space > start {
+                        end = space;
+                    }
+                } else if end == start {
+                    end = start + 1;
+                }
+            }
+
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for (ch, style) in &chars[start..end] {
+                match spans.last_mut() {
+                    Some(last) if last.style == *style => {
+                        last.content.to_mut().push(*ch);
+                    }
+                    _ => spans.push(Span::styled(ch.to_string(), *style)),
+                }
+            }
+            out.push(Line::from(spans));
+
+            start = end;
+            while start < chars.len() && chars[start].0 == ' ' {
+                start += 1;
+            }
+        }
+    }
+    out
 }
 
 fn message_lines(app: &App) -> Vec<Line<'static>> {

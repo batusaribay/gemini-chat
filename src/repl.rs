@@ -6,13 +6,17 @@ use crossterm::{
 };
 use std::io::{BufRead, IsTerminal, Write};
 
-use crate::{markdown, rpc, usage};
+use crate::{markdown, rpc, sessions, usage};
 
 /// A deliberately dumb frontend: a prompt, a line, an answer. Ctrl-D quits,
 /// Ctrl-C clears the line, and there are no commands to remember.
-pub fn run(chat: &mut rpc::Chat, markdown_on: bool) -> Result<()> {
+pub fn run(
+    chat: &mut rpc::Chat,
+    markdown_on: bool,
+    mut saved: Option<sessions::Session>,
+) -> Result<()> {
     if !std::io::stdin().is_terminal() {
-        return run_piped(chat, markdown_on);
+        return run_piped(chat, markdown_on, saved);
     }
 
     let mut history: Vec<String> = Vec::new();
@@ -41,21 +45,22 @@ pub fn run(chat: &mut rpc::Chat, markdown_on: bool) -> Result<()> {
         }
 
         history.push(prompt.clone());
-        let result = if markdown_on {
-            let mut buffer = String::new();
-            let result = chat.ask(&prompt, |delta| {
-                buffer.push_str(delta);
+        let mut buffer = String::new();
+        let result = chat.ask(&prompt, |delta| {
+            buffer.push_str(delta);
+            if markdown_on {
                 Ok(())
-            });
-            if result.is_ok() {
-                println!("{}", markdown::ansi(&buffer));
+            } else {
+                rpc::print_delta(delta)
             }
-            result
-        } else {
-            chat.ask(&prompt, rpc::print_delta)
-        };
+        });
+        if markdown_on && result.is_ok() {
+            println!("{}", markdown::ansi(&buffer));
+        }
         usage.record();
-        if let Err(err) = result {
+        if result.is_ok() {
+            save_turn(&mut saved, chat, &prompt, &buffer);
+        } else if let Err(err) = result {
             eprintln!("error: {err:#}");
         }
         println!();
@@ -63,7 +68,11 @@ pub fn run(chat: &mut rpc::Chat, markdown_on: bool) -> Result<()> {
 }
 
 /// Piped stdin has no key events, so read whole lines and skip the editor.
-fn run_piped(chat: &mut rpc::Chat, markdown_on: bool) -> Result<()> {
+fn run_piped(
+    chat: &mut rpc::Chat,
+    markdown_on: bool,
+    mut saved: Option<sessions::Session>,
+) -> Result<()> {
     let mut usage = usage::Usage::load();
     let overridden = false;
     for line in std::io::stdin().lock().lines() {
@@ -78,19 +87,21 @@ fn run_piped(chat: &mut rpc::Chat, markdown_on: bool) -> Result<()> {
             );
             return Ok(());
         }
-        if markdown_on {
-            let mut buffer = String::new();
-            let result = chat.ask(&prompt, |delta| {
-                buffer.push_str(delta);
+        let mut buffer = String::new();
+        let result = chat.ask(&prompt, |delta| {
+            buffer.push_str(delta);
+            if markdown_on {
                 Ok(())
-            });
-            if result.is_ok() {
-                println!("{}", markdown::ansi(&buffer));
+            } else {
+                rpc::print_delta(delta)
             }
-        } else {
-            chat.ask(&prompt, rpc::print_delta)?;
+        });
+        if markdown_on && result.is_ok() {
+            println!("{}", markdown::ansi(&buffer));
         }
+        result?;
         usage.record();
+        save_turn(&mut saved, chat, &prompt, &buffer);
         println!();
     }
     Ok(())
@@ -180,6 +191,20 @@ fn read_line(prompt: &str, history: &[String]) -> Result<Option<String>> {
     terminal::disable_raw_mode()?;
     println!();
     Ok(outcome)
+}
+
+fn save_turn(
+    saved: &mut Option<sessions::Session>,
+    chat: &mut rpc::Chat,
+    prompt: &str,
+    answer: &str,
+) {
+    let session =
+        saved.get_or_insert_with(|| sessions::Session::new(chat.model_name(), chat.effort_label()));
+    session.push("user", prompt);
+    session.push("model", answer);
+    session.thread = chat.thread();
+    let _ = session.save();
 }
 
 fn previous_boundary(text: &str, index: usize) -> usize {
