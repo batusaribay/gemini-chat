@@ -1,20 +1,27 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseEventKind,
 };
 use ratatui::{
-    layout::{Constraint, Layout},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
+    widgets::{Block, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
-use std::{sync::mpsc, thread, time::Duration};
+use std::{
+    process::{Command as Process, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
-use crate::{instructions, markdown, rpc, sessions, usage};
+use crate::{markdown, rpc, sessions, usage};
 
 enum Command {
     Ask(String),
+    Thread(Option<[String; 3]>),
+    Effort(rpc::Effort),
 }
 
 enum Event_ {
@@ -24,6 +31,7 @@ enum Event_ {
     Remaining(u32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     You,
     Model,
@@ -33,6 +41,82 @@ enum Role {
 struct Message {
     role: Role,
     text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    NewSession,
+    Sessions,
+    Markdown,
+    Effort,
+    Models,
+    Budget,
+    Instructions,
+    Copy,
+    Export,
+    Retry,
+    Help,
+    Quit,
+}
+
+impl Action {
+    const ALL: [Action; 12] = [
+        Action::NewSession,
+        Action::Sessions,
+        Action::Markdown,
+        Action::Effort,
+        Action::Models,
+        Action::Budget,
+        Action::Instructions,
+        Action::Copy,
+        Action::Export,
+        Action::Retry,
+        Action::Help,
+        Action::Quit,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Action::NewSession => "new session",
+            Action::Sessions => "sessions",
+            Action::Markdown => "toggle markdown",
+            Action::Effort => "cycle effort",
+            Action::Models => "models",
+            Action::Budget => "budget",
+            Action::Instructions => "instructions",
+            Action::Copy => "copy last answer",
+            Action::Export => "export transcript",
+            Action::Retry => "retry last prompt",
+            Action::Help => "keys",
+            Action::Quit => "quit",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Action::NewSession => "ctrl-n",
+            Action::Sessions => "ctrl-l",
+            Action::Markdown => "ctrl-m",
+            Action::Effort => "ctrl-e",
+            Action::Models => "ctrl-o",
+            Action::Budget => "ctrl-b",
+            Action::Instructions => "ctrl-i",
+            Action::Copy => "ctrl-y",
+            Action::Export => "ctrl-s",
+            Action::Retry => "ctrl-r",
+            Action::Help => "f1",
+            Action::Quit => "ctrl-q",
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Overlay {
+    None,
+    Palette,
+    Sessions,
+    Models,
+    Help,
 }
 
 struct App {
@@ -51,6 +135,11 @@ struct App {
     effort: String,
     instructions: Vec<String>,
     session: Option<sessions::Session>,
+    overlay: Overlay,
+    filter: String,
+    selected: usize,
+    listing: Vec<sessions::Session>,
+    notice: Option<(String, Instant)>,
 }
 
 pub fn run(
@@ -61,30 +150,24 @@ pub fn run(
     instruction_files: Vec<String>,
     saved: Option<sessions::Session>,
 ) -> Result<()> {
-    let remaining = usage::Usage::load().remaining();
-    let mut messages: Vec<Message> = saved
-        .as_ref()
-        .map(|session| {
-            session
-                .messages
-                .iter()
-                .map(|message| Message {
-                    role: if message.role == "user" {
-                        Role::You
-                    } else {
-                        Role::Model
-                    },
-                    text: message.text.clone(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    messages.push(Message {
-        role: Role::Note,
-        text: "ctrl-m markdown, ctrl-i instructions, g/G scroll".to_string(),
-    });
     let mut app = App {
-        messages,
+        messages: saved
+            .as_ref()
+            .map(|session| {
+                session
+                    .messages
+                    .iter()
+                    .map(|message| Message {
+                        role: if message.role == "user" {
+                            Role::You
+                        } else {
+                            Role::Model
+                        },
+                        text: message.text.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         input: String::new(),
         cursor: 0,
         history: Vec::new(),
@@ -94,11 +177,16 @@ pub fn run(
         scroll: 0,
         follow: true,
         markdown: markdown_on,
-        remaining,
+        remaining: usage::Usage::load().remaining(),
         model,
         effort,
         instructions: instruction_files,
         session: saved,
+        overlay: Overlay::None,
+        filter: String::new(),
+        selected: 0,
+        listing: Vec::new(),
+        notice: None,
     };
 
     let (command_tx, command_rx) = mpsc::channel::<Command>();
@@ -115,22 +203,31 @@ pub fn run(
 
 fn worker(mut chat: rpc::Chat, commands: mpsc::Receiver<Command>, events: mpsc::Sender<Event_>) {
     let mut usage = usage::Usage::load();
-    while let Ok(Command::Ask(prompt)) = commands.recv() {
-        let sender = events.clone();
-        let result = chat.ask(&prompt, |delta| {
-            let _ = sender.send(Event_::Delta(delta.to_string()));
-            Ok(())
-        });
-        usage.record();
-        match result {
-            Ok(()) => {
-                let _ = events.send(Event_::Done(chat.thread()));
+    while let Ok(command) = commands.recv() {
+        match command {
+            Command::Ask(prompt) => {
+                let sender = events.clone();
+                let result = chat.ask(&prompt, |delta| {
+                    let _ = sender.send(Event_::Delta(delta.to_string()));
+                    Ok(())
+                });
+                usage.record();
+                match result {
+                    Ok(()) => {
+                        let _ = events.send(Event_::Done(chat.thread()));
+                    }
+                    Err(err) => {
+                        let _ = events.send(Event_::Failed(format!("{err:#}")));
+                    }
+                }
+                let _ = events.send(Event_::Remaining(usage.remaining()));
             }
-            Err(err) => {
-                let _ = events.send(Event_::Failed(format!("{err:#}")));
+            Command::Thread(thread) => chat.set_thread(thread),
+            Command::Effort(effort) => {
+                chat.set_effort(effort);
+                chat.set_thread(None);
             }
         }
-        let _ = events.send(Event_::Remaining(usage.remaining()));
     }
 }
 
@@ -141,51 +238,7 @@ fn event_loop(
     events: mpsc::Receiver<Event_>,
 ) -> Result<()> {
     loop {
-        while let Ok(event) = events.try_recv() {
-            match event {
-                Event_::Delta(delta) => {
-                    if !app.abandoned {
-                        if let Some(message) = app.messages.last_mut() {
-                            if matches!(message.role, Role::Model) {
-                                message.text.push_str(&delta);
-                            }
-                        }
-                        // Keep the user's position if they scrolled up.
-                        if app.follow {
-                            app.scroll = u16::MAX;
-                        }
-                    }
-                }
-                Event_::Done(thread) => {
-                    app.streaming = false;
-                    app.abandoned = false;
-                    let answer = app
-                        .messages
-                        .iter()
-                        .rev()
-                        .find(|message| matches!(message.role, Role::Model))
-                        .map(|message| message.text.clone())
-                        .unwrap_or_default();
-                    let prompt = app.history.last().cloned().unwrap_or_default();
-                    let session = app
-                        .session
-                        .get_or_insert_with(|| sessions::Session::new(&app.model, &app.effort));
-                    session.push("user", &prompt);
-                    session.push("model", &answer);
-                    session.thread = thread;
-                    let _ = session.save();
-                }
-                Event_::Failed(error) => {
-                    app.streaming = false;
-                    app.abandoned = false;
-                    app.messages.push(Message {
-                        role: Role::Note,
-                        text: error,
-                    });
-                }
-                Event_::Remaining(count) => app.remaining = count,
-            }
-        }
+        drain_events(app, &events);
 
         terminal.draw(|frame| draw(frame, app))?;
 
@@ -206,9 +259,7 @@ fn event_loop(
                     app.follow = false;
                     app.scroll = app.scroll.saturating_sub(3);
                 }
-                MouseEventKind::ScrollDown => {
-                    app.scroll = app.scroll.saturating_add(3);
-                }
+                MouseEventKind::ScrollDown => app.scroll = app.scroll.saturating_add(3),
                 _ => {}
             },
             _ => {}
@@ -216,9 +267,69 @@ fn event_loop(
     }
 }
 
+fn drain_events(app: &mut App, events: &mpsc::Receiver<Event_>) {
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event_::Delta(delta) => {
+                if !app.abandoned {
+                    if let Some(message) = app.messages.last_mut() {
+                        if message.role == Role::Model {
+                            message.text.push_str(&delta);
+                        }
+                    }
+                    if app.follow {
+                        app.scroll = u16::MAX;
+                    }
+                }
+            }
+            Event_::Done(thread) => {
+                app.streaming = false;
+                app.abandoned = false;
+                save_turn(app, thread);
+            }
+            Event_::Failed(error) => {
+                app.streaming = false;
+                app.abandoned = false;
+                app.messages.push(Message {
+                    role: Role::Note,
+                    text: error,
+                });
+            }
+            Event_::Remaining(count) => app.remaining = count,
+        }
+    }
+}
+
+fn save_turn(app: &mut App, thread: Option<[String; 3]>) {
+    let answer = app
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Model)
+        .map(|message| message.text.clone())
+        .unwrap_or_default();
+    if answer.is_empty() {
+        return;
+    }
+    let prompt = app.history.last().cloned().unwrap_or_default();
+    let session = app
+        .session
+        .get_or_insert_with(|| sessions::Session::new(&app.model, &app.effort));
+    session.push("user", &prompt);
+    session.push("model", &answer);
+    session.thread = thread;
+    let _ = session.save();
+}
+
 fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> Result<bool> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    if app.overlay != Overlay::None {
+        return Ok(handle_overlay(app, key, commands));
+    }
+
     match key.code {
+        KeyCode::Char('q') if ctrl => return Ok(false),
         KeyCode::Char('d') if ctrl => return Ok(false),
         KeyCode::Char('c') if ctrl => {
             if app.input.is_empty() {
@@ -227,62 +338,40 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
             app.input.clear();
             app.cursor = 0;
         }
-        KeyCode::Char('m') if ctrl => app.markdown = !app.markdown,
+        KeyCode::Char('p') if ctrl => open_palette(app),
+        KeyCode::Char('l') if ctrl => open_sessions(app),
+        KeyCode::Char('o') if ctrl => {
+            app.overlay = Overlay::Models;
+            app.selected = 0;
+        }
+        KeyCode::Char('m') if ctrl => {
+            app.markdown = !app.markdown;
+            notice(
+                app,
+                format!("markdown {}", if app.markdown { "on" } else { "off" }),
+            );
+        }
+        KeyCode::Char('e') if ctrl => cycle_effort(app, commands),
+        KeyCode::Char('n') if ctrl => new_session(app, commands),
+        KeyCode::Char('b') if ctrl => {
+            let usage = usage::Usage::load();
+            notice(app, format!("{}/{} used today", usage.count, usage.limit));
+        }
         KeyCode::Char('i') if ctrl => {
             let text = if app.instructions.is_empty() {
-                "no instruction files loaded".to_string()
+                "no instruction files".to_string()
             } else {
-                app.instructions.join("\n")
+                app.instructions.join(", ")
             };
-            app.messages.push(Message {
-                role: Role::Note,
-                text,
-            });
+            notice(app, text);
         }
-        KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
-            app.input.insert(app.cursor, '\n');
-            app.cursor += 1;
-        }
-        KeyCode::Char('j') if ctrl => {
-            app.input.insert(app.cursor, '\n');
-            app.cursor += 1;
-        }
-        KeyCode::Enter => {
-            let prompt = app.input.trim().to_string();
-            if prompt.is_empty() {
-                return Ok(true);
-            }
-            if app.streaming {
-                app.messages.push(Message {
-                    role: Role::Note,
-                    text: "still answering; Esc stops it".to_string(),
-                });
-                return Ok(true);
-            }
-            if app.remaining == 0 {
-                app.messages.push(Message {
-                    role: Role::Note,
-                    text: "daily budget spent; run `gemini-chat budget <n>`".to_string(),
-                });
-                return Ok(true);
-            }
-            app.history.push(prompt.clone());
-            app.history_index = app.history.len();
-            app.input.clear();
-            app.cursor = 0;
-            app.messages.push(Message {
-                role: Role::You,
-                text: prompt.clone(),
-            });
-            app.messages.push(Message {
-                role: Role::Model,
-                text: String::new(),
-            });
-            app.streaming = true;
-            app.abandoned = false;
-            app.follow = true;
-            let _ = commands.send(Command::Ask(prompt));
-        }
+        KeyCode::Char('y') if ctrl => copy_answer(app),
+        KeyCode::Char('s') if ctrl => export(app)?,
+        KeyCode::Char('r') if ctrl => retry(app, commands),
+        KeyCode::F(1) => app.overlay = Overlay::Help,
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => insert(app, '\n'),
+        KeyCode::Char('j') if ctrl => insert(app, '\n'),
+        KeyCode::Enter => send(app, commands),
         KeyCode::Esc => {
             if app.streaming {
                 app.abandoned = true;
@@ -293,21 +382,17 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
             app.follow = false;
             app.scroll = app.scroll.saturating_sub(10);
         }
-        KeyCode::PageDown => {
-            app.scroll = app.scroll.saturating_add(10);
-        }
+        KeyCode::PageDown => app.scroll = app.scroll.saturating_add(10),
         KeyCode::Char('u') if ctrl => {
             app.follow = false;
             app.scroll = app.scroll.saturating_sub(5);
         }
-        KeyCode::Char('d') if ctrl => {
-            app.scroll = app.scroll.saturating_add(5);
-        }
-        KeyCode::Char('g') => {
+        KeyCode::Char('d') if ctrl => app.scroll = app.scroll.saturating_add(5),
+        KeyCode::Home if ctrl => {
             app.follow = false;
             app.scroll = 0;
         }
-        KeyCode::Char('G') => app.follow = true,
+        KeyCode::End if ctrl => app.follow = true,
         KeyCode::Up => {
             if app.history_index > 0 {
                 app.history_index -= 1;
@@ -325,12 +410,8 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
             }
             app.cursor = app.input.len();
         }
-        KeyCode::Left => {
-            app.cursor = previous_boundary(&app.input, app.cursor);
-        }
-        KeyCode::Right => {
-            app.cursor = next_boundary(&app.input, app.cursor);
-        }
+        KeyCode::Left => app.cursor = previous_boundary(&app.input, app.cursor),
+        KeyCode::Right => app.cursor = next_boundary(&app.input, app.cursor),
         KeyCode::Home => app.cursor = 0,
         KeyCode::End => app.cursor = app.input.len(),
         KeyCode::Backspace => {
@@ -346,28 +427,331 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
                 app.input.replace_range(app.cursor..next, "");
             }
         }
-        KeyCode::Char(ch) => {
-            app.input.insert(app.cursor, ch);
-            app.cursor += ch.len_utf8();
-        }
+        KeyCode::Char(ch) => insert(app, ch),
         _ => {}
     }
     Ok(true)
 }
 
-fn draw(frame: &mut ratatui::Frame, app: &mut App) {
-    let areas: [ratatui::layout::Rect; 3] = Layout::vertical([
-        Constraint::Min(3),
-        Constraint::Length(3),
-        Constraint::Length(1),
-    ])
-    .areas(frame.area());
+fn handle_overlay(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> bool {
+    match key.code {
+        KeyCode::Esc => {
+            app.overlay = Overlay::None;
+            app.filter.clear();
+        }
+        KeyCode::Up => app.selected = app.selected.saturating_sub(1),
+        KeyCode::Down => app.selected = app.selected.saturating_add(1),
+        KeyCode::Backspace => {
+            if app.overlay == Overlay::Palette {
+                app.filter.pop();
+                app.selected = 0;
+            }
+        }
+        KeyCode::Enter => match app.overlay {
+            Overlay::Palette => {
+                let actions = filtered(app);
+                if let Some(action) = actions.get(app.selected).copied() {
+                    app.overlay = Overlay::None;
+                    app.filter.clear();
+                    run_action(app, action, commands);
+                }
+            }
+            Overlay::Sessions => {
+                if let Some(session) = app.listing.get(app.selected).cloned() {
+                    resume(app, session, commands);
+                }
+            }
+            Overlay::Models | Overlay::Help => app.overlay = Overlay::None,
+            Overlay::None => {}
+        },
+        KeyCode::Char('n') if app.overlay == Overlay::Sessions => {
+            new_session(app, commands);
+        }
+        KeyCode::Char('d') if app.overlay == Overlay::Sessions => {
+            if let Some(session) = app.listing.get(app.selected) {
+                let _ = sessions::Session::delete(&session.id);
+                app.listing = sessions::list();
+                app.selected = app.selected.min(app.listing.len().saturating_sub(1));
+            }
+        }
+        KeyCode::Char(ch) => {
+            if app.overlay == Overlay::Palette && !key.modifiers.contains(KeyModifiers::CONTROL) {
+                app.filter.push(ch);
+                app.selected = 0;
+            }
+        }
+        KeyCode::F(1) => app.overlay = Overlay::None,
+        _ => {}
+    }
+    true
+}
 
-    let width = areas[0].width.max(10) as usize;
+fn filtered(app: &App) -> Vec<Action> {
+    let filter = app.filter.to_lowercase();
+    Action::ALL
+        .iter()
+        .copied()
+        .filter(|action| action.label().contains(&filter))
+        .collect()
+}
+
+fn run_action(app: &mut App, action: Action, commands: &mpsc::Sender<Command>) {
+    match action {
+        Action::NewSession => new_session(app, commands),
+        Action::Sessions => open_sessions(app),
+        Action::Markdown => app.markdown = !app.markdown,
+        Action::Effort => cycle_effort(app, commands),
+        Action::Models => {
+            app.overlay = Overlay::Models;
+            app.selected = 0;
+        }
+        Action::Budget => {
+            let usage = usage::Usage::load();
+            notice(app, format!("{}/{} used today", usage.count, usage.limit));
+        }
+        Action::Instructions => {
+            let text = if app.instructions.is_empty() {
+                "no instruction files".to_string()
+            } else {
+                app.instructions.join(", ")
+            };
+            notice(app, text);
+        }
+        Action::Copy => copy_answer(app),
+        Action::Export => {
+            let _ = export(app);
+        }
+        Action::Retry => retry(app, commands),
+        Action::Help => app.overlay = Overlay::Help,
+        Action::Quit => {}
+    }
+}
+
+fn open_palette(app: &mut App) {
+    app.overlay = Overlay::Palette;
+    app.filter.clear();
+    app.selected = 0;
+}
+
+fn open_sessions(app: &mut App) {
+    app.listing = sessions::list();
+    app.overlay = Overlay::Sessions;
+    app.selected = 0;
+}
+
+fn new_session(app: &mut App, commands: &mpsc::Sender<Command>) {
+    app.messages.clear();
+    app.session = None;
+    app.overlay = Overlay::None;
+    let _ = commands.send(Command::Thread(None));
+    notice(app, "new session");
+}
+
+fn resume(app: &mut App, session: sessions::Session, commands: &mpsc::Sender<Command>) {
+    app.messages = session
+        .messages
+        .iter()
+        .map(|message| Message {
+            role: if message.role == "user" {
+                Role::You
+            } else {
+                Role::Model
+            },
+            text: message.text.clone(),
+        })
+        .collect();
+    let _ = commands.send(Command::Thread(session.thread.clone()));
+    app.session = Some(session);
+    app.overlay = Overlay::None;
+    app.follow = true;
+}
+
+fn cycle_effort(app: &mut App, commands: &mpsc::Sender<Command>) {
+    let next = match app.effort.as_str() {
+        "low" => rpc::Effort::Medium,
+        "medium" => rpc::Effort::High,
+        _ => rpc::Effort::Low,
+    };
+    app.effort = next.label().to_string();
+    let _ = commands.send(Command::Effort(next));
+    app.messages.clear();
+    app.session = None;
+    notice(app, format!("effort {}, new thread", next.label()));
+}
+
+fn send(app: &mut App, commands: &mpsc::Sender<Command>) {
+    let prompt = app.input.trim().to_string();
+    if prompt.is_empty() {
+        return;
+    }
+    if app.streaming {
+        notice(app, "still answering, esc stops");
+        return;
+    }
+    if app.remaining == 0 {
+        notice(app, "budget spent, run gemini-chat budget <n>");
+        return;
+    }
+    app.history.push(prompt.clone());
+    app.history_index = app.history.len();
+    app.input.clear();
+    app.cursor = 0;
+    app.messages.push(Message {
+        role: Role::You,
+        text: prompt.clone(),
+    });
+    app.messages.push(Message {
+        role: Role::Model,
+        text: String::new(),
+    });
+    app.streaming = true;
+    app.abandoned = false;
+    app.follow = true;
+    let _ = commands.send(Command::Ask(prompt));
+}
+
+fn retry(app: &mut App, commands: &mpsc::Sender<Command>) {
+    let Some(prompt) = app.history.last().cloned() else {
+        notice(app, "nothing to retry");
+        return;
+    };
+    if app.streaming {
+        return;
+    }
+    app.messages.push(Message {
+        role: Role::Model,
+        text: String::new(),
+    });
+    app.streaming = true;
+    app.abandoned = false;
+    app.follow = true;
+    let _ = commands.send(Command::Ask(prompt));
+}
+
+fn copy_answer(app: &mut App) {
+    let Some(text) = app
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Model)
+        .map(|message| message.text.clone())
+    else {
+        notice(app, "no answer to copy");
+        return;
+    };
+    let copied = copy_to_clipboard(&text);
+    notice(
+        app,
+        if copied {
+            "copied"
+        } else {
+            "clipboard unavailable"
+        },
+    );
+}
+
+fn copy_to_clipboard(text: &str) -> bool {
+    for (program, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+    ] {
+        if let Ok(mut child) = Process::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().map(|status| status.success()).unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn export(app: &mut App) -> Result<()> {
+    let id = app
+        .session
+        .as_ref()
+        .map(|session| session.id.clone())
+        .unwrap_or_else(|| "draft".to_string());
+    let path = std::env::current_dir()?.join(format!("gemini-chat-{id}.md"));
+    let title = app
+        .session
+        .as_ref()
+        .map(|session| session.title.clone())
+        .unwrap_or_else(|| "conversation".to_string());
+    let mut body = format!("# {title}\n\n");
+    for message in &app.messages {
+        match message.role {
+            Role::You => body.push_str(&format!("> {}\n\n", message.text.replace('\n', "\n> "))),
+            Role::Model => body.push_str(&format!("{}\n\n", message.text)),
+            Role::Note => {}
+        }
+    }
+    std::fs::write(&path, body).context("write transcript")?;
+    notice(app, format!("saved {}", path.display()));
+    Ok(())
+}
+
+fn insert(app: &mut App, ch: char) {
+    app.input.insert(app.cursor, ch);
+    app.cursor += ch.len_utf8();
+}
+
+fn notice(app: &mut App, text: impl Into<String>) {
+    app.notice = Some((text.into(), Instant::now()));
+}
+
+fn draw(frame: &mut ratatui::Frame, app: &mut App) {
+    let area = frame.area();
+    let width = area.width.max(10);
+    let transient = app
+        .notice
+        .as_ref()
+        .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4));
+    let transient_height = u16::from(transient);
+    let input_limit = (area.height / 3).max(1);
+    let input_height = wrapped_height(&[Line::from(format!("> {}", app.input))], width as usize)
+        .clamp(1, input_limit);
+    let message_height = area.height.saturating_sub(input_height + transient_height);
+
+    let chunks: [Rect; 3] = Layout::vertical([
+        Constraint::Length(message_height),
+        Constraint::Length(transient_height),
+        Constraint::Length(input_height),
+    ])
+    .areas(area);
+
+    draw_messages(frame, app, chunks[0], width as usize);
+    if transient {
+        if let Some((text, _)) = &app.notice {
+            frame.render_widget(
+                Paragraph::new(text.as_str()).style(Style::default().add_modifier(Modifier::DIM)),
+                chunks[1],
+            );
+        }
+    }
+    draw_input(frame, app, chunks[2]);
+
+    match app.overlay {
+        Overlay::None => {}
+        Overlay::Palette => draw_palette(frame, app),
+        Overlay::Sessions => draw_sessions(frame, app),
+        Overlay::Models => draw_models(frame, app),
+        Overlay::Help => draw_help(frame, app),
+    }
+}
+
+fn draw_messages(frame: &mut ratatui::Frame, app: &mut App, area: Rect, width: usize) {
     let lines = wrap_lines(message_lines(app), width);
     let total = lines.len() as u16;
-    let visible = areas[0].height;
-    let max_scroll = total.saturating_sub(visible);
+    let max_scroll = total.saturating_sub(area.height);
     if app.follow {
         app.scroll = max_scroll;
     } else {
@@ -378,93 +762,228 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     }
     frame.render_widget(
         Paragraph::new(Text::from(lines)).scroll((app.scroll, 0)),
-        areas[0],
+        area,
     );
-    let mut scrollbar = ScrollbarState::new(max_scroll as usize).position(app.scroll as usize);
-    frame.render_stateful_widget(
-        Scrollbar::new(ScrollbarOrientation::VerticalRight),
-        areas[0],
-        &mut scrollbar,
-    );
-
-    let mut input_lines: Vec<Line> = vec![Line::from(vec![
-        Span::styled("> ", Style::default().add_modifier(Modifier::DIM)),
-        Span::raw(app.input.clone()),
-    ])];
-    let _ = &mut input_lines;
-    frame.render_widget(
-        Paragraph::new(Text::from(input_lines)).wrap(Wrap { trim: false }),
-        areas[1],
-    );
-    let (cursor_x, cursor_y) = cursor_position(app, areas[1]);
-    frame.set_cursor_position((cursor_x, cursor_y));
-
-    let mode = if app.markdown { "md" } else { "plain" };
-    let state = if app.streaming {
-        "streaming · esc stops"
-    } else if app.follow {
-        "idle · g top"
-    } else {
-        "scrolled · G follows"
-    };
-    let left = format!("{} · {}", app.model, app.effort);
-    let right = format!("{} left · {} · {}", app.remaining, mode, state);
-    let right_width = unicode_width::UnicodeWidthStr::width(right.as_str()) as u16;
-    let columns =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).split(areas[2]);
-    frame.render_widget(
-        Paragraph::new(left).style(Style::default().add_modifier(Modifier::BOLD)),
-        columns[0],
-    );
-    frame.render_widget(
-        Paragraph::new(right)
-            .style(Style::default().add_modifier(Modifier::DIM))
-            .alignment(ratatui::layout::Alignment::Right),
-        columns[1],
-    );
-}
-
-fn cursor_position(app: &App, area: ratatui::layout::Rect) -> (u16, u16) {
-    use unicode_width::UnicodeWidthChar;
-    let width = area.width.max(1) as usize;
-    let mut column = 2usize; // "> "
-    let mut row = 0usize;
-    for ch in app.input[..app.cursor].chars() {
-        if ch == '\n' {
-            row += 1;
-            column = 0;
-            continue;
-        }
-        let advance = ch.width().unwrap_or(0);
-        if column + advance > width {
-            row += 1;
-            column = 0;
-        }
-        column += advance;
+    if total > area.height {
+        let mut bar = ScrollbarState::new(max_scroll as usize).position(app.scroll as usize);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight),
+            area,
+            &mut bar,
+        );
     }
-    let x = area.x + column.min(width.saturating_sub(1)) as u16;
-    let y = (area.y + row as u16).min(area.y + area.height.saturating_sub(1));
-    (x, y)
 }
 
-fn previous_boundary(text: &str, index: usize) -> usize {
-    text[..index]
-        .char_indices()
-        .next_back()
-        .map(|(position, _)| position)
-        .unwrap_or(0)
+fn draw_input(frame: &mut ratatui::Frame, app: &mut App, area: Rect) {
+    let width = area.width.max(1);
+    let lines = wrap_lines(
+        vec![Line::from(vec![
+            Span::styled("> ", Style::default().fg(Color::Cyan)),
+            Span::raw(app.input.clone()),
+        ])],
+        width as usize,
+    );
+    let total = lines.len() as u16;
+    let offset = total.saturating_sub(area.height);
+    frame.render_widget(Paragraph::new(Text::from(lines)).scroll((offset, 0)), area);
+
+    let (column, row) = cursor_spot(&app.input, app.cursor, width as usize);
+    let y = area.y + row.saturating_sub(offset);
+    let x = area.x + column.min(width.saturating_sub(1));
+    frame.set_cursor_position((x, y.min(area.bottom().saturating_sub(1))));
 }
 
-fn next_boundary(text: &str, index: usize) -> usize {
-    text[index..]
-        .chars()
-        .next()
-        .map(|ch| index + ch.len_utf8())
-        .unwrap_or(index)
+fn draw_palette(frame: &mut ratatui::Frame, app: &mut App) {
+    let area = centered(frame.area(), 70, 60);
+    frame.render_widget(Clear, area);
+    let title = if app.filter.is_empty() {
+        " commands ".to_string()
+    } else {
+        format!(" commands · {} ", app.filter)
+    };
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let actions = filtered(app);
+    let rows: Vec<Line> = actions
+        .iter()
+        .enumerate()
+        .map(|(index, action)| {
+            let style = if index == app.selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            Line::from(vec![
+                Span::styled(format!(" {:<28}", action.label()), style),
+                Span::styled(
+                    format!("{:<8}", action.key()),
+                    style.add_modifier(Modifier::DIM),
+                ),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(Text::from(rows)), inner);
 }
 
-/// Word wraps styled lines to an exact width, so scroll offsets are real line
-/// numbers instead of an estimate.
+fn draw_sessions(frame: &mut ratatui::Frame, app: &mut App) {
+    let area = centered(frame.area(), 70, 60);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered().title(" sessions ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if app.listing.is_empty() {
+        frame.render_widget(
+            Paragraph::new("no saved sessions").style(Style::default().add_modifier(Modifier::DIM)),
+            inner,
+        );
+        return;
+    }
+    app.selected = app.selected.min(app.listing.len() - 1);
+    let rows: Vec<Line> = app
+        .listing
+        .iter()
+        .enumerate()
+        .map(|(index, session)| {
+            let style = if index == app.selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(
+                format!(" {:>3} msgs  {}", session.messages.len(), session.title),
+                style,
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(Text::from(rows)), inner);
+}
+
+fn draw_models(frame: &mut ratatui::Frame, app: &mut App) {
+    let area = centered(frame.area(), 60, 30);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered().title(" models ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let list = format!(" {} · {} effort", app.model, app.effort);
+    frame.render_widget(Paragraph::new(list), inner);
+}
+
+fn draw_help(frame: &mut ratatui::Frame, app: &mut App) {
+    let area = centered(frame.area(), 70, 70);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered().title(" keys ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let rows: Vec<Line> = [
+        ("enter", "send"),
+        ("alt+enter, ctrl-j", "newline"),
+        ("esc", "stop or close"),
+        ("ctrl-p", "commands"),
+        ("ctrl-l", "sessions"),
+        ("ctrl-n", "new session"),
+        ("ctrl-m", "markdown"),
+        ("ctrl-e", "effort"),
+        ("ctrl-o", "models"),
+        ("ctrl-b", "budget"),
+        ("ctrl-i", "instructions"),
+        ("ctrl-y", "copy last answer"),
+        ("ctrl-s", "export transcript"),
+        ("ctrl-r", "retry last prompt"),
+        ("ctrl-u, ctrl-d", "scroll half page"),
+        ("ctrl-home, ctrl-end", "top, follow"),
+        ("pgup, pgdn, wheel", "scroll"),
+        ("ctrl-c", "clear input, then quit"),
+        ("ctrl-q", "quit"),
+    ]
+    .iter()
+    .map(|(key, what)| {
+        Line::from(vec![
+            Span::styled(
+                format!(" {:<20}", key),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(*what, Style::default().add_modifier(Modifier::DIM)),
+        ])
+    })
+    .collect();
+    let _ = app;
+    frame.render_widget(
+        Paragraph::new(Text::from(rows)).alignment(Alignment::Left),
+        inner,
+    );
+}
+
+fn centered(area: Rect, width_percent: u16, height_percent: u16) -> Rect {
+    let width = area.width * width_percent / 100;
+    let height = area.height * height_percent / 100;
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+fn message_lines(app: &App) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for message in &app.messages {
+        let (marker, colour) = match message.role {
+            Role::You => ("> ", Color::Cyan),
+            Role::Model => ("  ", Color::Reset),
+            Role::Note => ("! ", Color::Yellow),
+        };
+        let gutter = Span::styled(marker, Style::default().fg(colour));
+
+        if app.markdown && message.role == Role::Model {
+            let parsed = markdown::parse(&message.text);
+            if parsed.is_empty() {
+                lines.push(Line::from(vec![gutter.clone()]));
+            }
+            for (index, line) in parsed.into_iter().enumerate() {
+                let mut spans = Vec::new();
+                if index == 0 {
+                    spans.push(gutter.clone());
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+                for span in line {
+                    spans.push(Span::styled(span.text, style_for(span.style)));
+                }
+                lines.push(Line::from(spans));
+            }
+        } else {
+            for (index, text) in message.text.split('\n').enumerate() {
+                let mut spans = Vec::new();
+                if index == 0 {
+                    spans.push(gutter.clone());
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::raw(text.to_string()));
+                lines.push(Line::from(spans));
+            }
+        }
+        lines.push(Line::from(""));
+    }
+    lines
+}
+
+fn style_for(style: markdown::Style) -> Style {
+    match style {
+        markdown::Style::Plain => Style::default(),
+        markdown::Style::Bold | markdown::Style::Heading => Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+        markdown::Style::Italic => Style::default().add_modifier(Modifier::ITALIC),
+        markdown::Style::Code | markdown::Style::Quote => Style::default().fg(Color::Yellow),
+        markdown::Style::Dim => Style::default().add_modifier(Modifier::DIM),
+        markdown::Style::Link => Style::default().fg(Color::Blue),
+    }
+}
+
 fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
     use unicode_width::UnicodeWidthChar;
 
@@ -518,9 +1037,7 @@ fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
             let mut spans: Vec<Span<'static>> = Vec::new();
             for (ch, style) in &chars[start..end] {
                 match spans.last_mut() {
-                    Some(last) if last.style == *style => {
-                        last.content.to_mut().push(*ch);
-                    }
+                    Some(last) if last.style == *style => last.content.to_mut().push(*ch),
                     _ => spans.push(Span::styled(ch.to_string(), *style)),
                 }
             }
@@ -535,75 +1052,43 @@ fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
     out
 }
 
-fn message_lines(app: &App) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    for message in &app.messages {
-        let (label, colour) = match message.role {
-            Role::You => ("you: ", Color::Cyan),
-            Role::Model => ("gemini: ", Color::Green),
-            Role::Note => ("note: ", Color::Yellow),
-        };
-        let mut first = true;
-        if app.markdown && matches!(message.role, Role::Model) {
-            for line in markdown::parse(&message.text) {
-                let mut spans: Vec<Span<'static>> = Vec::new();
-                if first {
-                    spans.push(Span::styled(
-                        label,
-                        Style::default().fg(colour).add_modifier(Modifier::BOLD),
-                    ));
-                    first = false;
-                }
-                for span in line {
-                    spans.push(Span::styled(
-                        span.text,
-                        match span.style {
-                            markdown::Style::Bold | markdown::Style::Heading => {
-                                Style::default().add_modifier(Modifier::BOLD)
-                            }
-                            markdown::Style::Italic => {
-                                Style::default().add_modifier(Modifier::ITALIC)
-                            }
-                            markdown::Style::Code
-                            | markdown::Style::Dim
-                            | markdown::Style::Quote => {
-                                Style::default().add_modifier(Modifier::DIM)
-                            }
-                            markdown::Style::Link => Style::default().fg(Color::Blue),
-                            markdown::Style::Plain => Style::default(),
-                        },
-                    ));
-                }
-                lines.push(Line::from(spans));
-            }
-        } else {
-            for (index, text) in message.text.split('\n').enumerate() {
-                let mut spans = Vec::new();
-                if index == 0 {
-                    spans.push(Span::styled(
-                        label,
-                        Style::default().fg(colour).add_modifier(Modifier::BOLD),
-                    ));
-                }
-                spans.push(Span::raw(text.to_string()));
-                lines.push(Line::from(spans));
-            }
-            if message.text.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    label,
-                    Style::default().fg(colour).add_modifier(Modifier::BOLD),
-                )));
-            }
-        }
-        lines.push(Line::from(""));
-    }
-    lines
+fn wrapped_height(lines: &[Line<'static>], width: usize) -> u16 {
+    wrap_lines(lines.to_vec(), width).len() as u16
 }
 
-#[allow(dead_code)]
-fn load_instruction_summary() -> Vec<String> {
-    instructions::load(None, true)
-        .into_iter()
-        .map(|item| format!("{} ({} bytes)", item.path.display(), item.text.len()))
-        .collect()
+fn cursor_spot(input: &str, cursor: usize, width: usize) -> (u16, u16) {
+    use unicode_width::UnicodeWidthChar;
+    let width = width.max(1);
+    let mut column = 2usize; // "> "
+    let mut row = 0usize;
+    for ch in input[..cursor].chars() {
+        if ch == '\n' {
+            row += 1;
+            column = 0;
+            continue;
+        }
+        let advance = ch.width().unwrap_or(0);
+        if column + advance > width {
+            row += 1;
+            column = 0;
+        }
+        column += advance;
+    }
+    (column as u16, row as u16)
+}
+
+fn previous_boundary(text: &str, index: usize) -> usize {
+    text[..index]
+        .char_indices()
+        .next_back()
+        .map(|(position, _)| position)
+        .unwrap_or(0)
+}
+
+fn next_boundary(text: &str, index: usize) -> usize {
+    text[index..]
+        .chars()
+        .next()
+        .map(|ch| index + ch.len_utf8())
+        .unwrap_or(index)
 }

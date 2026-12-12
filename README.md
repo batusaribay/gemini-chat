@@ -58,6 +58,26 @@ REPL keys: Enter sends, arrows and Home/End move the cursor, Ctrl-A and Ctrl-E j
 to the ends, Ctrl-U clears, Ctrl-C clears the line, Ctrl-D quits, up and down walk
 history.
 
+TUI: a single column of messages, a prompt pinned at the bottom, and no status
+bar. Transient notices appear above the prompt and fade.
+
+Keys: Enter sends, Alt+Enter or Ctrl-J adds a line, arrows/Home/End edit, Ctrl-P
+opens the command palette, Ctrl-L lists sessions, Ctrl-N starts a new one, Ctrl-M
+toggles markdown, Ctrl-E cycles effort, Ctrl-O shows models, Ctrl-B shows budget,
+Ctrl-I shows instruction files, Ctrl-Y copies the last answer, Ctrl-S exports the
+transcript, Ctrl-R retries the last prompt, F1 lists keys, Esc stops a stream or
+closes an overlay, PgUp/PgDn, Ctrl-U/Ctrl-D and the wheel scroll, Ctrl-Home goes
+to the top, Ctrl-End follows, Ctrl-C clears the input and quits when empty.
+
+Thinking effort: `--effort low|medium|high`, default medium, or `effort = "low"`
+in config. The account exposes one model, so effort is the only lever on speed.
+Measured on a free account for the same short prompt: default 14s, medium 32s,
+low 18s, with most of that time spent upstream before the first chunk arrives.
+
+REPL keys: Enter sends, arrows and Home/End move the cursor, Ctrl-A and Ctrl-E jump
+to the ends, Ctrl-U clears, Ctrl-C clears the line, Ctrl-D quits, up and down walk
+history.
+
 TUI keys: Enter sends, Alt+Enter or Ctrl-J adds a line, arrows/Home/End edit,
 Ctrl-P and Ctrl-N walk history, Esc abandons the current stream, PgUp/PgDn or
 Ctrl-U/Ctrl-D scroll, g and G jump to top and bottom, the mouse wheel scrolls,

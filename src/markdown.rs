@@ -24,6 +24,7 @@ pub type Line = Vec<Span>;
 pub fn parse(markdown: &str) -> Vec<Line> {
     let mut lines: Vec<Line> = vec![Vec::new()];
     let mut stack: Vec<Style> = Vec::new();
+    let mut link_url: Option<String> = None;
     let active = |stack: &Vec<Style>| -> Style {
         stack
             .iter()
@@ -42,7 +43,10 @@ pub fn parse(markdown: &str) -> Vec<Line> {
                     Tag::Heading { .. } => Some(Style::Heading),
                     Tag::CodeBlock(_) => Some(Style::Code),
                     Tag::BlockQuote(_) => Some(Style::Quote),
-                    Tag::Link { .. } => Some(Style::Link),
+                    Tag::Link { dest_url, .. } => {
+                        link_url = Some(dest_url.to_string());
+                        Some(Style::Link)
+                    }
                     Tag::Item => {
                         push_text(&mut lines, &mut stack, "- ", Style::Plain);
                         None
@@ -64,6 +68,13 @@ pub fn parse(markdown: &str) -> Vec<Line> {
                         | TagEnd::Link
                 ) {
                     stack.pop();
+                }
+                if matches!(tag, TagEnd::Link) {
+                    if let Some(url) = link_url.take() {
+                        if !url.is_empty() {
+                            push_text(&mut lines, &mut stack, &format!(" ({url})"), Style::Dim);
+                        }
+                    }
                 }
                 // Blocks end at different events; without this, list items and
                 // paragraphs run together on one line.
