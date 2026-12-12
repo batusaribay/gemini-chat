@@ -43,80 +43,12 @@ struct Message {
     text: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Action {
-    NewSession,
-    Sessions,
-    Markdown,
-    Effort,
-    Models,
-    Budget,
-    Instructions,
-    Copy,
-    Export,
-    Retry,
-    Help,
-    Quit,
-}
-
-impl Action {
-    const ALL: [Action; 12] = [
-        Action::NewSession,
-        Action::Sessions,
-        Action::Markdown,
-        Action::Effort,
-        Action::Models,
-        Action::Budget,
-        Action::Instructions,
-        Action::Copy,
-        Action::Export,
-        Action::Retry,
-        Action::Help,
-        Action::Quit,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Action::NewSession => "new session",
-            Action::Sessions => "sessions",
-            Action::Markdown => "toggle markdown",
-            Action::Effort => "cycle effort",
-            Action::Models => "models",
-            Action::Budget => "budget",
-            Action::Instructions => "instructions",
-            Action::Copy => "copy last answer",
-            Action::Export => "export transcript",
-            Action::Retry => "retry last prompt",
-            Action::Help => "keys",
-            Action::Quit => "quit",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Action::NewSession => "ctrl-n",
-            Action::Sessions => "ctrl-l",
-            Action::Markdown => "ctrl-m",
-            Action::Effort => "ctrl-e",
-            Action::Models => "ctrl-o",
-            Action::Budget => "ctrl-b",
-            Action::Instructions => "ctrl-i",
-            Action::Copy => "ctrl-y",
-            Action::Export => "ctrl-s",
-            Action::Retry => "ctrl-r",
-            Action::Help => "f1",
-            Action::Quit => "ctrl-q",
-        }
-    }
-}
-
 #[derive(PartialEq, Eq)]
 enum Overlay {
     None,
-    Palette,
+    Keys,
     Sessions,
     Models,
-    Help,
 }
 
 struct App {
@@ -136,7 +68,6 @@ struct App {
     instructions: Vec<String>,
     session: Option<sessions::Session>,
     overlay: Overlay,
-    filter: String,
     selected: usize,
     listing: Vec<sessions::Session>,
     notice: Option<(String, Instant)>,
@@ -183,7 +114,6 @@ pub fn run(
         instructions: instruction_files,
         session: saved,
         overlay: Overlay::None,
-        filter: String::new(),
         selected: 0,
         listing: Vec::new(),
         notice: None,
@@ -338,12 +268,9 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
             app.input.clear();
             app.cursor = 0;
         }
-        KeyCode::Char('p') if ctrl => open_palette(app),
+        KeyCode::Char('p') if ctrl => open_keys(app),
         KeyCode::Char('l') if ctrl => open_sessions(app),
-        KeyCode::Char('o') if ctrl => {
-            app.overlay = Overlay::Models;
-            app.selected = 0;
-        }
+        KeyCode::Char('o') if ctrl => app.overlay = Overlay::Models,
         KeyCode::Char('m') if ctrl => {
             app.markdown = !app.markdown;
             notice(
@@ -368,7 +295,6 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
         KeyCode::Char('y') if ctrl => copy_answer(app),
         KeyCode::Char('s') if ctrl => export(app)?,
         KeyCode::Char('r') if ctrl => retry(app, commands),
-        KeyCode::F(1) => app.overlay = Overlay::Help,
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => insert(app, '\n'),
         KeyCode::Char('j') if ctrl => insert(app, '\n'),
         KeyCode::Enter => send(app, commands),
@@ -434,103 +360,43 @@ fn handle_key(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
 }
 
 fn handle_overlay(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::Esc => {
-            app.overlay = Overlay::None;
-            app.filter.clear();
+        KeyCode::Esc => app.overlay = Overlay::None,
+        KeyCode::Char('p') if ctrl => app.overlay = Overlay::None,
+        KeyCode::Up if app.overlay == Overlay::Sessions => {
+            app.selected = app.selected.saturating_sub(1);
         }
-        KeyCode::Up => app.selected = app.selected.saturating_sub(1),
-        KeyCode::Down => app.selected = app.selected.saturating_add(1),
-        KeyCode::Backspace => {
-            if app.overlay == Overlay::Palette {
-                app.filter.pop();
-                app.selected = 0;
-            }
+        KeyCode::Down if app.overlay == Overlay::Sessions => {
+            let last = app.listing.len().saturating_sub(1);
+            app.selected = app.selected.saturating_add(1).min(last);
         }
         KeyCode::Enter => match app.overlay {
-            Overlay::Palette => {
-                let actions = filtered(app);
-                if let Some(action) = actions.get(app.selected).copied() {
-                    app.overlay = Overlay::None;
-                    app.filter.clear();
-                    run_action(app, action, commands);
-                }
-            }
             Overlay::Sessions => {
-                if let Some(session) = filtered_sessions(app).get(app.selected).cloned() {
+                if let Some(session) = app.listing.get(app.selected).cloned() {
                     resume(app, session, commands);
                 }
             }
-            Overlay::Models | Overlay::Help => app.overlay = Overlay::None,
+            Overlay::Keys | Overlay::Models => app.overlay = Overlay::None,
             Overlay::None => {}
         },
         KeyCode::Char('n') if app.overlay == Overlay::Sessions => {
             new_session(app, commands);
         }
         KeyCode::Char('d') if app.overlay == Overlay::Sessions => {
-            if let Some(session) = filtered_sessions(app).get(app.selected) {
+            if let Some(session) = app.listing.get(app.selected) {
                 let _ = sessions::Session::delete(&session.id);
                 app.listing = sessions::list();
                 app.selected = app.selected.min(app.listing.len().saturating_sub(1));
             }
         }
-        KeyCode::Char(ch) => {
-            if app.overlay == Overlay::Palette && !key.modifiers.contains(KeyModifiers::CONTROL) {
-                app.filter.push(ch);
-                app.selected = 0;
-            }
-        }
-        KeyCode::F(1) => app.overlay = Overlay::None,
         _ => {}
     }
     true
 }
 
-fn filtered(app: &App) -> Vec<Action> {
-    let filter = app.filter.to_lowercase();
-    Action::ALL
-        .iter()
-        .copied()
-        .filter(|action| action.label().contains(&filter))
-        .collect()
-}
-
-fn run_action(app: &mut App, action: Action, commands: &mpsc::Sender<Command>) {
-    match action {
-        Action::NewSession => new_session(app, commands),
-        Action::Sessions => open_sessions(app),
-        Action::Markdown => app.markdown = !app.markdown,
-        Action::Effort => cycle_effort(app, commands),
-        Action::Models => {
-            app.overlay = Overlay::Models;
-            app.selected = 0;
-        }
-        Action::Budget => {
-            let usage = usage::Usage::load();
-            notice(app, format!("{}/{} used today", usage.count, usage.limit));
-        }
-        Action::Instructions => {
-            let text = if app.instructions.is_empty() {
-                "no instruction files".to_string()
-            } else {
-                app.instructions.join(", ")
-            };
-            notice(app, text);
-        }
-        Action::Copy => copy_answer(app),
-        Action::Export => {
-            let _ = export(app);
-        }
-        Action::Retry => retry(app, commands),
-        Action::Help => app.overlay = Overlay::Help,
-        Action::Quit => {}
-    }
-}
-
-fn open_palette(app: &mut App) {
-    app.overlay = Overlay::Palette;
-    app.filter.clear();
-    app.selected = 0;
+fn open_keys(app: &mut App) {
+    app.overlay = Overlay::Keys;
 }
 
 fn open_sessions(app: &mut App) {
@@ -741,10 +607,9 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
 
     match app.overlay {
         Overlay::None => {}
-        Overlay::Palette => draw_palette(frame, app),
+        Overlay::Keys => draw_keys(frame),
         Overlay::Sessions => draw_sessions(frame, app),
         Overlay::Models => draw_models(frame, app),
-        Overlay::Help => draw_help(frame, app),
     }
 }
 
@@ -799,31 +664,32 @@ struct PanelRow {
 }
 
 struct Panel<'a> {
-    query: &'a str,
-    cursor: usize,
+    title: &'a str,
     rows: Vec<PanelRow>,
-    selected: usize,
+    selected: Option<usize>,
     footer: &'a str,
-    counter: String,
+    counter: Option<String>,
     empty: &'a str,
 }
 
-/// One overlay widget for commands, sessions, models and keys: a reverse video
-/// slab sized to its content, a query row, a full width selection bar, and a
-/// dim footer. Returns the cursor position for the query row.
-fn draw_panel(frame: &mut ratatui::Frame, area: Rect, panel: Panel) -> (u16, u16) {
+/// One overlay widget for keys, sessions and models: a reverse video slab sized
+/// to its content, a title row, an optional full width selection bar, and a dim
+/// footer. Overlays are reference windows, so there is no query row.
+fn draw_panel(frame: &mut ratatui::Frame, area: Rect, panel: Panel) {
     use unicode_width::UnicodeWidthStr;
 
     let base = Style::default().add_modifier(Modifier::REVERSED);
     let dim = base.add_modifier(Modifier::DIM);
 
+    let counter = panel.counter.unwrap_or_default();
     let widest = panel
         .rows
         .iter()
         .map(|row| row.label.width() + row.meta.width() + 8)
+        .chain(std::iter::once(panel.footer.width() + counter.width() + 6))
         .max()
-        .unwrap_or(40)
-        .max(40);
+        .unwrap_or(32)
+        .max(32);
     let width = widest.min(area.width.saturating_sub(4) as usize) as u16;
     let height = (panel.rows.len().max(1) + 4).min(area.height.saturating_sub(2) as usize) as u16;
     let rect = Rect::new(
@@ -835,18 +701,15 @@ fn draw_panel(frame: &mut ratatui::Frame, area: Rect, panel: Panel) -> (u16, u16
 
     frame.render_widget(Clear, rect);
     frame.render_widget(Block::default().style(base), rect);
-
-    let query = format!("> {}", panel.query);
     frame.render_widget(
-        Paragraph::new(query).style(base),
+        Paragraph::new(panel.title).style(dim),
         Rect::new(rect.x + 1, rect.y + 1, rect.width.saturating_sub(2), 1),
     );
 
-    let rows = height.saturating_sub(4) as usize;
-    let top = if panel.rows.is_empty() {
-        0
-    } else {
-        panel.selected.saturating_sub(rows.saturating_sub(1))
+    let visible = height.saturating_sub(4) as usize;
+    let top = match panel.selected {
+        Some(selected) if visible > 0 => (selected + 1).saturating_sub(visible),
+        _ => 0,
     };
 
     if panel.rows.is_empty() {
@@ -855,15 +718,14 @@ fn draw_panel(frame: &mut ratatui::Frame, area: Rect, panel: Panel) -> (u16, u16
             Rect::new(rect.x + 1, rect.y + 2, rect.width.saturating_sub(2), 1),
         );
     } else {
-        for (index, row) in panel.rows.iter().enumerate().skip(top).take(rows) {
+        for (index, row) in panel.rows.iter().enumerate().skip(top).take(visible) {
             let y = rect.y + 2 + (index - top) as u16;
-            let row_rect = Rect::new(rect.x, y, rect.width, 1);
-            let selected = index == panel.selected;
-            let style = if selected {
+            let style = if panel.selected == Some(index) {
                 // Punch a normal strip out of the reversed slab: that is the
                 // selection bar, edge to edge.
+                let row_rect = Rect::new(rect.x, y, rect.width, 1);
                 frame.render_widget(Clear, row_rect);
-                frame.render_widget(Block::default().style(Style::default()), row_rect);
+                frame.render_widget(Block::default(), row_rect);
                 Style::default().add_modifier(Modifier::BOLD)
             } else {
                 base
@@ -871,10 +733,9 @@ fn draw_panel(frame: &mut ratatui::Frame, area: Rect, panel: Panel) -> (u16, u16
 
             let meta_width = row.meta.width() as u16;
             let room = rect.width.saturating_sub(meta_width + 4) as usize;
-            let label: String = row.label.chars().take(room).collect();
             frame.render_widget(
-                Paragraph::new(label).style(style),
-                Rect::new(rect.x + 1, y, rect.width.saturating_sub(2), 1),
+                Paragraph::new(take_width(&row.label, room)).style(style),
+                Rect::new(rect.x + 1, y, room as u16, 1),
             );
             if meta_width > 0 {
                 frame.render_widget(
@@ -891,7 +752,7 @@ fn draw_panel(frame: &mut ratatui::Frame, area: Rect, panel: Panel) -> (u16, u16
     }
 
     let footer_y = rect.y + height.saturating_sub(1);
-    let counter_width = panel.counter.width() as u16;
+    let counter_width = counter.width() as u16;
     frame.render_widget(
         Paragraph::new(panel.footer).style(dim),
         Rect::new(
@@ -903,7 +764,7 @@ fn draw_panel(frame: &mut ratatui::Frame, area: Rect, panel: Panel) -> (u16, u16
     );
     if counter_width > 0 {
         frame.render_widget(
-            Paragraph::new(panel.counter).style(dim),
+            Paragraph::new(counter).style(dim),
             Rect::new(
                 rect.x + rect.width.saturating_sub(counter_width + 1),
                 footer_y,
@@ -912,147 +773,107 @@ fn draw_panel(frame: &mut ratatui::Frame, area: Rect, panel: Panel) -> (u16, u16
             ),
         );
     }
-
-    let before = &panel.query[..panel.cursor.min(panel.query.len())];
-    let x = (rect.x + 3 + before.width() as u16).min(rect.right().saturating_sub(2));
-    (x, rect.y + 1)
 }
 
-fn filtered_actions(app: &App) -> Vec<Action> {
-    let filter = app.filter.to_lowercase();
-    Action::ALL
-        .iter()
-        .copied()
-        .filter(|action| action.label().contains(&filter) || action.key().contains(&filter))
-        .collect()
+fn take_width(text: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
 }
 
-fn filtered_sessions(app: &App) -> Vec<sessions::Session> {
-    let filter = app.filter.to_lowercase();
-    app.listing
-        .iter()
-        .filter(|session| filter.is_empty() || session.title.to_lowercase().contains(&filter))
-        .cloned()
-        .collect()
-}
+const KEYS: [(&str, &str); 18] = [
+    ("enter", "send"),
+    ("alt+enter", "newline"),
+    ("esc", "stop or close"),
+    ("ctrl-p", "keys"),
+    ("ctrl-l", "sessions"),
+    ("ctrl-n", "new session"),
+    ("ctrl-m", "markdown"),
+    ("ctrl-e", "effort"),
+    ("ctrl-o", "model"),
+    ("ctrl-b", "budget"),
+    ("ctrl-i", "instructions"),
+    ("ctrl-y", "copy answer"),
+    ("ctrl-s", "export"),
+    ("ctrl-r", "retry"),
+    ("pgup/pgdn, ctrl-u/d", "scroll"),
+    ("ctrl-home, ctrl-end", "top, follow"),
+    ("ctrl-c", "clear, then quit"),
+    ("ctrl-q", "quit"),
+];
 
-fn draw_palette(frame: &mut ratatui::Frame, app: &mut App) {
-    let actions = filtered_actions(app);
-    let rows = actions
+fn draw_keys(frame: &mut ratatui::Frame) {
+    let rows = KEYS
         .iter()
-        .map(|action| PanelRow {
-            label: action.label().to_string(),
-            meta: action.key().to_string(),
+        .map(|(key, what)| PanelRow {
+            label: (*key).to_string(),
+            meta: (*what).to_string(),
         })
         .collect();
-    app.selected = app.selected.min(actions.len().saturating_sub(1));
-    let (x, y) = draw_panel(
+    draw_panel(
         frame,
         frame.area(),
         Panel {
-            query: &app.filter,
-            cursor: app.filter.len(),
+            title: "keys",
             rows,
-            selected: app.selected,
-            footer: "enter run · esc close",
-            counter: format!("{}", actions.len()),
-            empty: "no matches",
+            selected: None,
+            footer: "esc close",
+            counter: Some(KEYS.len().to_string()),
+            empty: "no keys",
         },
     );
-    frame.set_cursor_position((x, y));
 }
 
 fn draw_sessions(frame: &mut ratatui::Frame, app: &mut App) {
-    let listing = filtered_sessions(app);
-    let rows = listing
+    let rows = app
+        .listing
         .iter()
         .map(|session| PanelRow {
             label: session.title.clone(),
             meta: format!("{} msgs", session.messages.len()),
         })
         .collect();
-    app.selected = app.selected.min(listing.len().saturating_sub(1));
-    let (x, y) = draw_panel(
+    app.selected = app.selected.min(app.listing.len().saturating_sub(1));
+    draw_panel(
         frame,
         frame.area(),
         Panel {
-            query: &app.filter,
-            cursor: app.filter.len(),
+            title: "sessions",
             rows,
-            selected: app.selected,
-            footer: "enter open · n new · d delete",
-            counter: format!("{}", listing.len()),
+            selected: Some(app.selected),
+            footer: "enter open · n new · d delete · esc close",
+            counter: Some(app.listing.len().to_string()),
             empty: "no sessions",
         },
     );
-    frame.set_cursor_position((x, y));
 }
 
-fn draw_models(frame: &mut ratatui::Frame, app: &mut App) {
+fn draw_models(frame: &mut ratatui::Frame, app: &App) {
     let rows = vec![PanelRow {
         label: app.model.clone(),
         meta: app.effort.clone(),
     }];
-    let (x, y) = draw_panel(
+    draw_panel(
         frame,
         frame.area(),
         Panel {
-            query: &app.filter,
-            cursor: app.filter.len(),
+            title: "model",
             rows,
-            selected: 0,
-            footer: "enter close · esc close",
-            counter: "1".to_string(),
-            empty: "no models",
+            selected: None,
+            footer: "ctrl-e effort · esc close",
+            counter: None,
+            empty: "no model",
         },
     );
-    frame.set_cursor_position((x, y));
-}
-
-fn draw_help(frame: &mut ratatui::Frame, app: &mut App) {
-    let entries = [
-        ("enter", "send"),
-        ("alt+enter", "newline"),
-        ("esc", "stop or close"),
-        ("ctrl-p", "commands"),
-        ("ctrl-l", "sessions"),
-        ("ctrl-n", "new session"),
-        ("ctrl-m", "markdown"),
-        ("ctrl-e", "effort"),
-        ("ctrl-o", "models"),
-        ("ctrl-b", "budget"),
-        ("ctrl-i", "instructions"),
-        ("ctrl-y", "copy answer"),
-        ("ctrl-s", "export"),
-        ("ctrl-r", "retry"),
-        ("ctrl-home", "top"),
-        ("ctrl-end", "follow"),
-        ("ctrl-c", "clear, then quit"),
-        ("ctrl-q", "quit"),
-    ];
-    let filter = app.filter.to_lowercase();
-    let rows: Vec<PanelRow> = entries
-        .iter()
-        .filter(|(key, what)| filter.is_empty() || key.contains(&filter) || what.contains(&filter))
-        .map(|(key, what)| PanelRow {
-            label: (*key).to_string(),
-            meta: (*what).to_string(),
-        })
-        .collect();
-    let (x, y) = draw_panel(
-        frame,
-        frame.area(),
-        Panel {
-            query: &app.filter,
-            cursor: app.filter.len(),
-            rows,
-            selected: 0,
-            footer: "esc close",
-            counter: format!("{}", entries.len()),
-            empty: "no matches",
-        },
-    );
-    frame.set_cursor_position((x, y));
 }
 
 fn message_lines(app: &App) -> Vec<Line<'static>> {
