@@ -1,0 +1,141 @@
+# gemini-chat
+
+A Rust CLI to chat with the Gemini web app from the terminal, using your browser
+session instead of an API key.
+
+```
+gemini-chat ask "why is the sky blue"
+gemini-chat repl
+gemini-chat tui
+```
+
+## Install
+
+```
+cargo install --path .
+```
+
+## Login
+
+```
+gemini-chat login                       # chrome, profile "Default"
+gemini-chat login --browser chromium
+gemini-chat login --browser brave --profile "Profile 1"
+```
+
+Login reads the browser's cookie database, decrypts it with the keyring entry
+Chrome keeps under "Chrome Safe Storage", writes
+`~/.config/gemini-chat/cookies.txt` (0600), and opens the Gemini app once to
+confirm the session. Cookie import is Linux only, since it depends on libsecret
+and the Chromium database layout. Other platforms can provide the cookie file by
+hand.
+
+When the stored token falls behind a rotation, the next command re-imports from
+the browser automatically. If Gemini uses an account slot, pin it:
+
+```
+account = "1"
+```
+
+## Frontends
+
+```
+gemini-chat ask "..."     one question, answer printed
+gemini-chat repl          line by line, no commands, Ctrl-D quits
+gemini-chat tui           full screen
+```
+
+Markdown is on for terminals and off for pipes. Override per run with
+`--markdown` or `--no-markdown`, or set `markdown = true` in config. In the TUI,
+Ctrl-M toggles it live.
+
+REPL keys: Enter sends, Ctrl-C clears the line, Ctrl-D quits, up and down walk
+history.
+
+TUI keys: Enter sends, Alt+Enter or Ctrl-J adds a line, Esc abandons the current
+stream, PgUp/PgDn scroll, up and down walk history, Ctrl-M toggles markdown,
+Ctrl-I lists loaded instruction files, Ctrl-D quits.
+
+## Instructions
+
+The model has no file access, so instructions travel inside the prompt. These are
+loaded, in order, and prepended once when a thread starts:
+
+1. `AGENTS.md` in the current directory
+2. `~/.config/gemini-chat/instructions.md`
+3. `instructions = "path"` in config, or `--instructions <path>`
+
+`gemini-chat instructions` opens the global file in `$EDITOR`.
+`gemini-chat instructions --show` lists what is loaded and how large it is.
+
+## Serve
+
+```
+gemini-chat serve --port 8787
+```
+
+Exposes a Gemini-compatible API on localhost:
+
+```
+curl http://127.0.0.1:8787/v1beta/models
+curl -X POST http://127.0.0.1:8787/v1beta/models/gemini-auto:generateContent \
+  -H 'content-type: application/json' \
+  -d '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}'
+```
+
+Any Gemini-compatible client can use it, including Antigravity CLI:
+
+```
+gemini-chat agy -p "hello"
+gemini-chat agy            # interactive
+```
+
+`agy` runs against a separate HOME, so your own settings, login and conversations
+stay untouched. Requests are flattened into one prompt per call, so tool calling
+is not supported.
+
+## Budget
+
+```
+gemini-chat budget        # today's usage
+gemini-chat budget 100    # raise the daily cap
+```
+
+Calls are counted locally, default 50 per day. When the cap is reached, `ask` and
+`repl` ask once whether to continue, and `serve` returns 429 with the same advice.
+Each upstream call is preceded by a random 1 to 3 second pause, and a 429 gets one
+longer backoff before a single retry. A 401 or a sign-in challenge stops the run.
+
+## How it works
+
+- One page load scrapes the XSRF token, build label and session id.
+- A `batchexecute` call lists the models the account exposes.
+- Each turn POSTs an `f.req` payload to `StreamGenerate`, signed with
+  `SAPISIDHASH`, and prints cumulative chunks as deltas.
+- Conversation ids come back with every reply and are replayed, so a thread
+  continues instead of starting over.
+
+## Notes
+
+- Cookies are full account credentials. Keep the file private and do not share
+  it. Revoke with Google Account > Security > Your devices > Sign out of all
+  devices if it leaks, then run `login` again.
+- Automated access to the consumer web app is outside Google's terms. Use a
+  separate account, and keep usage light.
+- Chat only. The web app exposes no function calling, so tool use is emulated at
+  best and unreliable.
+
+## Development
+
+```
+cargo fmt
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+CI runs those on Linux, macOS and Windows. Releases are tagged `vX.Y.Z` and
+produce `gemini-chat-<platform>` archives with the binary, README and LICENSE.
+
+## License
+
+MIT
