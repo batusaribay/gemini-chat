@@ -49,6 +49,11 @@ Markdown is on for terminals and off for pipes. Override per run with
 `--markdown` or `--no-markdown`, or set `markdown = true` in config. In the TUI,
 Ctrl-M toggles it live.
 
+Thinking effort: `--effort low|medium|high`, default medium, or `effort = "low"`
+in config. The account exposes one model, so effort is the only lever on speed.
+Measured on a free account for the same short prompt: default 14s, medium 32s,
+low 18s, with most of that time spent upstream before the first chunk arrives.
+
 REPL keys: Enter sends, Ctrl-C clears the line, Ctrl-D quits, up and down walk
 history.
 

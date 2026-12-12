@@ -108,8 +108,10 @@ async fn model_action(
             .into_response();
     }
 
+    let effort = effort_from(model);
+
     match action {
-        "generateContent" => match generate(shared, prompt).await {
+        "generateContent" => match generate(shared, prompt, effort).await {
             Ok(answer) => Json(json!({
                 "candidates": [{
                     "content": { "role": "model", "parts": [{ "text": answer }] },
@@ -121,7 +123,7 @@ async fn model_action(
             .into_response(),
             Err(err) => error_response(err),
         },
-        "streamGenerateContent" => match stream(shared, prompt) {
+        "streamGenerateContent" => match stream(shared, prompt, effort) {
             Ok(stream) => Sse::new(stream).into_response(),
             Err(err) => error_response(err),
         },
@@ -141,10 +143,10 @@ fn error_response(err: anyhow::Error) -> axum::response::Response {
         .into_response()
 }
 
-async fn generate(shared: Shared, prompt: String) -> Result<String> {
+async fn generate(shared: Shared, prompt: String, effort: rpc::Effort) -> Result<String> {
     tokio::task::spawn_blocking(move || {
         let mut answer = String::new();
-        ask_once(&shared, &prompt, |delta| {
+        ask_once(&shared, &prompt, effort, |delta| {
             answer.push_str(delta);
             Ok(())
         })?;
@@ -156,11 +158,12 @@ async fn generate(shared: Shared, prompt: String) -> Result<String> {
 fn stream(
     shared: Shared,
     prompt: String,
+    effort: rpc::Effort,
 ) -> Result<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
     let (tx, rx) = mpsc::channel::<String>(32);
     std::thread::spawn(move || {
         let tx_delta = tx.clone();
-        let result = ask_once(&shared, &prompt, |delta| {
+        let result = ask_once(&shared, &prompt, effort, |delta| {
             let payload = json!({
                 "candidates": [{
                     "content": { "role": "model", "parts": [{ "text": delta }] },
@@ -188,7 +191,7 @@ fn stream(
 }
 
 /// Sends one prompt upstream, refreshing the tokens once if the session rotated.
-fn ask_once<F>(shared: &Shared, prompt: &str, mut on_delta: F) -> Result<()>
+fn ask_once<F>(shared: &Shared, prompt: &str, effort: rpc::Effort, mut on_delta: F) -> Result<()>
 where
     F: FnMut(&str) -> Result<()>,
 {
@@ -199,6 +202,7 @@ where
             guard.prefix.clone(),
             clone_session(&guard.session),
             guard.model.clone(),
+            effort,
         );
         chat.ask(prompt, on_delta)
     };
@@ -224,6 +228,19 @@ where
             guard.model = available[0].clone();
             attempt(&guard, &mut on_delta).map_err(|_| first.context("after session refresh"))
         }
+    }
+}
+
+/// Antigravity names models like "Gemini 4 Hydrogen (High)"; the effort is in the
+/// label even though the model itself is always the account's one model.
+fn effort_from(model: &str) -> rpc::Effort {
+    let name = model.to_lowercase();
+    if name.contains("low") {
+        rpc::Effort::Low
+    } else if name.contains("high") || name.contains("xhigh") {
+        rpc::Effort::High
+    } else {
+        rpc::Effort::Medium
     }
 }
 

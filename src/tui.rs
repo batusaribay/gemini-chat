@@ -44,12 +44,14 @@ struct App {
     markdown: bool,
     remaining: u32,
     model: String,
+    effort: String,
     instructions: Vec<String>,
 }
 
 pub fn run(
     chat: rpc::Chat,
     model: String,
+    effort: String,
     markdown_on: bool,
     instruction_files: Vec<String>,
 ) -> Result<()> {
@@ -66,6 +68,7 @@ pub fn run(
         markdown: markdown_on,
         remaining,
         model,
+        effort,
         instructions: instruction_files,
     };
 
@@ -291,8 +294,8 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let mode = if app.markdown { "md on" } else { "md off" };
     let state = if app.streaming { "streaming" } else { "idle" };
     let status = format!(
-        "{} · {} left · {} · {} · Ctrl-D quit",
-        app.model, app.remaining, mode, state
+        "{} · {} effort · {} left · {} · {} · Ctrl-D quit",
+        app.model, app.effort, app.remaining, mode, state
     );
     frame.render_widget(
         Paragraph::new(status).style(Style::default().add_modifier(Modifier::DIM)),

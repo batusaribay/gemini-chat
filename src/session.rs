@@ -12,10 +12,13 @@ pub struct Connection {
 
 pub fn connect(
     model: &str,
+    effort: Option<String>,
     instructions_path: Option<PathBuf>,
     project_instructions: bool,
+    timing: bool,
 ) -> Result<Connection> {
     let config = config::Config::load()?;
+    let effort = resolve_effort(&config, effort)?;
     let prefix = config.account_prefix();
     let client = page::client()?;
     let session = open(&config, &client)?;
@@ -37,7 +40,8 @@ pub fn connect(
         )
     })?;
 
-    let mut chat = rpc::Chat::new(client, prefix, session, chosen);
+    let mut chat = rpc::Chat::new(client, prefix, session, chosen, effort);
+    chat.timing = timing;
     let path = instructions_path.or_else(|| config.instructions.clone());
     let loaded = instructions::load(path.as_ref(), project_instructions);
     chat.set_instructions(instructions::preamble(&loaded));
@@ -65,6 +69,19 @@ pub fn open(config: &config::Config, client: &Client) -> Result<page::Session> {
                 .map_err(|err| err.context(first))
         }
     }
+}
+
+/// Flag beats config, config beats medium.
+fn resolve_effort(config: &config::Config, flag: Option<String>) -> Result<rpc::Effort> {
+    if let Some(value) = flag {
+        return rpc::Effort::parse(&value)
+            .with_context(|| format!("unknown effort '{value}', use low, medium or high"));
+    }
+    Ok(config
+        .effort
+        .as_deref()
+        .and_then(rpc::Effort::parse)
+        .unwrap_or(rpc::Effort::Medium))
 }
 
 /// Markdown is on for terminals and off for pipes, unless a flag or the config

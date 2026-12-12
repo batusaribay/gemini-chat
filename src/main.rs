@@ -42,6 +42,12 @@ enum Command {
         /// Print the answer as plain text
         #[arg(long = "no-markdown")]
         no_markdown: bool,
+        /// Thinking level: low, medium (default) or high
+        #[arg(long)]
+        effort: Option<String>,
+        /// Print request timings to stderr
+        #[arg(long)]
+        timing: bool,
         /// Extra instruction file
         #[arg(long)]
         instructions: Option<PathBuf>,
@@ -57,6 +63,12 @@ enum Command {
         /// Print answers as plain text
         #[arg(long = "no-markdown")]
         no_markdown: bool,
+        /// Thinking level: low, medium (default) or high
+        #[arg(long)]
+        effort: Option<String>,
+        /// Print request timings to stderr
+        #[arg(long)]
+        timing: bool,
         /// Extra instruction file
         #[arg(long)]
         instructions: Option<PathBuf>,
@@ -72,6 +84,12 @@ enum Command {
         /// Print answers as plain text
         #[arg(long = "no-markdown")]
         no_markdown: bool,
+        /// Thinking level: low, medium (default) or high
+        #[arg(long)]
+        effort: Option<String>,
+        /// Print request timings to stderr
+        #[arg(long)]
+        timing: bool,
         /// Extra instruction file
         #[arg(long)]
         instructions: Option<PathBuf>,
@@ -125,21 +143,33 @@ fn main() -> Result<()> {
             markdown,
             no_markdown,
             instructions,
+            effort,
+            timing,
         } => {
             let prompt = prompt.join(" ");
             if prompt.trim().is_empty() {
                 eprintln!("usage: gemini-chat ask <question>");
                 std::process::exit(2);
             }
-            ask(&prompt, &model, markdown, no_markdown, instructions)
+            ask(
+                &prompt,
+                &model,
+                markdown,
+                no_markdown,
+                instructions,
+                effort,
+                timing,
+            )
         }
         Command::Repl {
             model,
             markdown,
             no_markdown,
             instructions,
+            effort,
+            timing,
         } => {
-            let connection = session::connect(&model, instructions, true)?;
+            let connection = session::connect(&model, effort, instructions, true, timing)?;
             let render = session::markdown_default(&connection.config, markdown, no_markdown);
             let mut chat = connection.chat;
             repl::run(&mut chat, render)
@@ -149,15 +179,18 @@ fn main() -> Result<()> {
             markdown,
             no_markdown,
             instructions,
+            effort,
+            timing,
         } => {
-            let connection = session::connect(&model, instructions, true)?;
+            let connection = session::connect(&model, effort, instructions, true, timing)?;
             let render = session::markdown_default(&connection.config, markdown, no_markdown);
             let files = instructions::load(None, true)
                 .into_iter()
                 .map(|item| format!("{} · {} bytes", item.path.display(), item.text.len()))
                 .collect();
             let model_name = connection.chat.model_name().to_string();
-            tui::run(connection.chat, model_name, render, files)
+            let effort = connection.chat.effort_label().to_string();
+            tui::run(connection.chat, model_name, effort, render, files)
         }
         Command::Instructions { show } => edit_instructions(show),
         Command::Login { browser, profile } => {
@@ -216,8 +249,10 @@ fn ask(
     markdown: bool,
     no_markdown: bool,
     instructions: Option<PathBuf>,
+    effort: Option<String>,
+    timing: bool,
 ) -> Result<()> {
-    let connection = session::connect(model, instructions, true)?;
+    let connection = session::connect(model, effort, instructions, true, timing)?;
     let render = session::markdown_default(&connection.config, markdown, no_markdown);
     let mut chat = connection.chat;
 

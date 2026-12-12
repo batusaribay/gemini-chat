@@ -8,6 +8,46 @@ use crate::page::{self, Session};
 
 pub const DEFAULT_MODEL: &str = "gemini";
 
+/// Thinking level, as sent in the payload. The numbers come from reverse
+/// engineered clients, not from Google docs, so they are measured, not trusted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Effort {
+    Default,
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "default" | "" => Some(Effort::Default),
+            "low" => Some(Effort::Low),
+            "medium" => Some(Effort::Medium),
+            "high" => Some(Effort::High),
+            _ => None,
+        }
+    }
+
+    pub fn value(self) -> u8 {
+        match self {
+            Effort::Default => 0,
+            Effort::Low => 1,
+            Effort::Medium => 4,
+            Effort::High => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Effort::Default => "default",
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+        }
+    }
+}
+
 /// The ids Gemini hands back for a thread, replayed on the next turn so the web
 /// app appends to the same conversation instead of starting a new one.
 #[derive(Clone)]
@@ -25,10 +65,18 @@ pub struct Chat {
     previous: String,
     conversation: Option<Conversation>,
     instructions: Option<String>,
+    effort: Effort,
+    pub timing: bool,
 }
 
 impl Chat {
-    pub fn new(client: Client, prefix: String, session: Session, model: Model) -> Self {
+    pub fn new(
+        client: Client,
+        prefix: String,
+        session: Session,
+        model: Model,
+        effort: Effort,
+    ) -> Self {
         Chat {
             client,
             prefix,
@@ -37,6 +85,8 @@ impl Chat {
             previous: String::new(),
             conversation: None,
             instructions: None,
+            effort,
+            timing: false,
         }
     }
 
@@ -44,6 +94,10 @@ impl Chat {
     /// reuse the conversation instead of repeating it.
     pub fn model_name(&self) -> &str {
         &self.model.name
+    }
+
+    pub fn effort_label(&self) -> &'static str {
+        self.effort.label()
     }
 
     pub fn set_instructions(&mut self, text: Option<String>) {
@@ -60,7 +114,8 @@ impl Chat {
             (Some(text), None) => format!("{text}\n\n{prompt}"),
             _ => prompt.to_string(),
         };
-        let (body, request_id) = build_body(&prompt, self.conversation.as_ref());
+        let (body, request_id) = build_body(&prompt, self.conversation.as_ref(), self.effort);
+        let started = std::time::Instant::now();
         let url = format!("{}{}{}", page::BASE, self.prefix, page::GENERATE);
 
         let build = || -> Result<reqwest::blocking::RequestBuilder> {
@@ -117,10 +172,12 @@ impl Chat {
             break;
         }
         let resp = response.context("no response from gemini")?;
+        let responded = started.elapsed();
 
         let mut reader = BufReader::new(resp);
         let mut raw = Vec::new();
         let mut emitted = false;
+        let mut first_chunk: Option<std::time::Duration> = None;
         loop {
             raw.clear();
             let read = reader.read_until(b'\n', &mut raw)?;
@@ -129,10 +186,14 @@ impl Chat {
             }
             let line = String::from_utf8_lossy(&raw);
             let (text, conversation) = parse_chunk(&line);
+
             if let Some(conversation) = conversation {
                 self.conversation = Some(conversation);
             }
             let Some(text) = text else { continue };
+            if first_chunk.is_none() {
+                first_chunk = Some(started.elapsed());
+            }
             if text == self.previous {
                 continue;
             }
@@ -150,19 +211,33 @@ impl Chat {
         if !emitted {
             bail!("gemini returned an empty answer (expired cookies, quota, or a changed payload)");
         }
+        if self.timing {
+            eprintln!(
+                "timing: response {} ms, first chunk {} ms, total {} ms, effort {}",
+                responded.as_millis(),
+                first_chunk.unwrap_or_default().as_millis(),
+                started.elapsed().as_millis(),
+                self.effort.label()
+            );
+        }
         Ok(())
     }
 }
 
 /// The inner payload is a sparse 69 element array. Only the indexes the backend
 /// reads are populated; the rest must still be present as null.
-fn build_body(prompt: &str, conversation: Option<&Conversation>) -> (String, String) {
+fn build_body(
+    prompt: &str,
+    conversation: Option<&Conversation>,
+    effort: Effort,
+) -> (String, String) {
     let metadata = match conversation {
         Some(c) => json!([c.cid, c.rid, c.rcid, null, null, null, null, null, null, ""]),
         None => json!(["", "", "", null, null, null, null, null, null, ""]),
     };
 
-    let mut inner = vec![Value::Null; 69];
+    let length = if effort == Effort::Default { 69 } else { 81 };
+    let mut inner = vec![Value::Null; length];
     inner[0] = json!([prompt, 0, null, [], null, null, 0]);
     inner[1] = json!(["en"]);
     inner[2] = metadata;
@@ -180,6 +255,9 @@ fn build_body(prompt: &str, conversation: Option<&Conversation>) -> (String, Str
     inner[59] = json!(request_id.clone());
     inner[61] = json!([]);
     inner[68] = json!(2);
+    if effort != Effort::Default {
+        inner[80] = json!(effort.value());
+    }
 
     let inner_json = Value::Array(inner).to_string();
     (json!([null, inner_json]).to_string(), request_id)
@@ -335,8 +413,24 @@ mod tests {
     }
 
     #[test]
+    fn effort_mapping_matches_reference_clients() {
+        assert_eq!(Effort::Low.value(), 1);
+        assert_eq!(Effort::Medium.value(), 4);
+        assert_eq!(Effort::High.value(), 2);
+        assert_eq!(Effort::parse("low"), Some(Effort::Low));
+        assert_eq!(Effort::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn default_effort_keeps_the_short_payload() {
+        let (body, _) = build_body("hi", None, Effort::Default);
+        assert!(body.contains("hi"));
+        assert!(!body.contains("\"80\""));
+    }
+
+    #[test]
     fn known_length_request_id_is_uuid_shaped() {
-        let (body, id) = build_body("hi", None);
+        let (body, id) = build_body("hi", None, Effort::Medium);
         assert!(body.contains(&id));
         assert_eq!(id.len(), 36);
     }

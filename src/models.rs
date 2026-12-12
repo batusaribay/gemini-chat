@@ -68,7 +68,19 @@ pub fn discover(client: &Client, session: &Session, prefix: &str) -> Result<Vec<
     }
 
     let inner = find_rpc_payload(&body, LIST_RPC).context("model list payload missing")?;
+    if std::env::var("GEMINI_CHAT_DEBUG").is_ok() {
+        let head: String = inner.chars().take(1500).collect();
+        eprintln!("models payload: {head}");
+    }
     let models = parse_models(&inner)?;
+    if std::env::var("GEMINI_CHAT_DEBUG").is_ok() {
+        for model in &models {
+            eprintln!(
+                "model {} id {} capacity {} field {}",
+                model.name, model.id, model.capacity, model.capacity_field
+            );
+        }
+    }
     if models.is_empty() {
         bail!("account exposes no models");
     }
