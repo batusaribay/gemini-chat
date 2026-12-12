@@ -359,6 +359,7 @@ fn save_turn(
     let _ = session.save();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ask(
     prompt: &str,
     model: &str,
