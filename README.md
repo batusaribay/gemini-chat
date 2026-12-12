@@ -77,9 +77,9 @@ gemini-chat sessions --show <id>     # transcript
 gemini-chat sessions --delete <id>
 ```
 
-`-c` and `--continue` reopen the most recent session. Resuming replays the stored
-Gemini thread ids; if the server no longer knows the thread, the messages are
-flattened into a prompt instead, so old sessions still work.
+`-c` and `--continue` reopen the most recent session and replay its stored Gemini
+thread ids. If Google no longer knows that thread, the turn fails; flattening the
+stored messages into a prompt is not implemented yet.
 
 ## Instructions
 
